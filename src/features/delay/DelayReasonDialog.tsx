@@ -4,6 +4,7 @@ import { DELAY_REASON_CATEGORIES, DELAY_REASON_OTHERS } from '../../domain'
 import { useQAStore } from '../../store/qaStore'
 import { fmtDate } from '../scope'
 import type { DelayItem } from './delay'
+import { isBeyondMrd, reasonTitle } from './delay'
 
 interface Props {
   open: boolean
@@ -22,6 +23,9 @@ const fieldCls =
  */
 export function DelayReasonDialog({ open, onClose, items, onSubmit }: Props) {
   const [picked, setPicked] = useState<Set<string>>(new Set())
+  // Past the MRD the vendor gives the reason for going beyond MRD (same reason list), not a delay reason.
+  const title = reasonTitle(items)
+  const beyond = title !== 'Reason for delay'
   const [category, setCategory] = useState('')
   const [remark, setRemark] = useState('')
   const [revised, setRevised] = useState('')
@@ -53,7 +57,7 @@ export function DelayReasonDialog({ open, onClose, items, onSubmit }: Props) {
     <Modal
       open={open}
       onClose={onClose}
-      title={items.length > 1 ? 'Reason for delay' : 'Reason for delay'}
+      title={title}
       size="lg"
       footer={
         <>
@@ -68,8 +72,10 @@ export function DelayReasonDialog({ open, onClose, items, onSubmit }: Props) {
     >
       <div className="space-y-3 text-sm">
         <div className="rounded-lg border border-[#fecaca] bg-[#fef2f2] px-3 py-2 text-[12px] text-[#991b1b]">
-          {items.length === 1 ? 'This activity is' : `${items.length} activities are`} past the planned end date. Tell the PIC why. The PIC will
-          accept the reason or send it back. You cannot submit the activity until a reason is given.
+          {beyond
+            ? <>{items.length === 1 ? 'This activity is' : `${items.length} activities are`} beyond the MRD, the deciding date. Tell MSIL why. You cannot submit the activity until a reason is given.</>
+            : <>{items.length === 1 ? 'This activity is' : `${items.length} activities are`} past the planned end date. Tell the PIC why. The PIC will
+          accept the reason or send it back. You cannot submit the activity until a reason is given.</>}
         </div>
 
         <div className="max-h-[200px] overflow-auto rounded-lg border border-[var(--color-border)]">
@@ -87,13 +93,14 @@ export function DelayReasonDialog({ open, onClose, items, onSubmit }: Props) {
                     </div>
                     {i.sentBackComment && (
                       <div className="mt-1 rounded bg-[#fff7ed] px-2 py-1 text-[10.5px] text-[#9a3412]">
-                        Sent back by the PIC: “{i.sentBackComment}”
+                        Sent back by MSIL: “{i.sentBackComment}”
                       </div>
                     )}
                   </td>
                   <td className="whitespace-nowrap px-3 py-2 text-right align-top text-[11px]">
                     <div className="text-[var(--color-muted)]">Planned end {fmtDate(i.plannedEnd)}</div>
                     <div className="font-semibold text-[#b91c1c]">{i.daysLate} day{i.daysLate === 1 ? '' : 's'} late</div>
+                    {isBeyondMrd(i) && <div className="text-[#b91c1c]">MRD {fmtDate(i.mrd!)} passed</div>}
                   </td>
                 </tr>
               ))}
@@ -103,7 +110,7 @@ export function DelayReasonDialog({ open, onClose, items, onSubmit }: Props) {
 
         <label className="block">
           <span className="mb-1 block text-[11px] font-medium text-[var(--color-muted)]">Reason (required)</span>
-          <select value={category} onChange={(e) => setCategory(e.target.value)} className={fieldCls} aria-label="Reason for delay">
+          <select value={category} onChange={(e) => setCategory(e.target.value)} className={fieldCls} aria-label={title}>
             <option value="">Choose a reason…</option>
             {categories.map((c) => (
               <option key={c} value={c}>{c}</option>

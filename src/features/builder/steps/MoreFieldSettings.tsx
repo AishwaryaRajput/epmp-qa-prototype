@@ -9,6 +9,7 @@ import type { PersonaId } from '../../../store/personaStore'
 import { PERSONAS } from '../../../store/personaStore'
 import { Button } from '../../../components'
 import { RoleChips } from './ActivityRuleEditors'
+import { ConditionEditor } from './RuleEditors'
 import { useQAStore } from '../../../store/qaStore'
 
 const sel = 'rounded border border-[var(--color-border)] bg-white px-1.5 py-1 text-xs'
@@ -183,11 +184,11 @@ const newStage = (cols: TableColumn[]): RowReviewStage => ({
 const ROUTE_TARGETS: { value: string; label: string }[] = [{ value: 'Close', label: 'Close the row' }, { value: 'Vendor', label: 'The Vendor' }, ...PERSONAS.filter((p) => p.id !== 'Vendor' && p.id !== 'Admin').map((p) => ({ value: p.id, label: p.label }))]
 
 /** Per-row review chain (FieldDefinition.rowReview): each row is decided stage by stage. */
-export function RowReviewEditor({ field, onUpdate }: { field: FieldDefinition; onUpdate: Update }) {
+export function RowReviewEditor({ field, onUpdate, allFields = [] }: { field: FieldDefinition; onUpdate: Update; allFields?: FieldDefinition[] }) {
   const cols = field.columns ?? []
   const rv = field.rowReview
   const set = (next: RowReview | undefined) => onUpdate({ rowReview: next })
-  const upd = (i: number, u: Partial<RowReviewStage>) => rv && set({ stages: rv.stages.map((s, j) => (j === i ? { ...s, ...u } : s)) })
+  const upd = (i: number, u: Partial<RowReviewStage>) => rv && set({ ...rv, stages: rv.stages.map((s, j) => (j === i ? { ...s, ...u } : s)) })
   const colPick = (value: string | undefined, onChange: (v: string | undefined) => void, label: string, blank = '— none —') => (
     <select value={value ?? ''} onChange={(e) => onChange(e.target.value || undefined)} className={sel} aria-label={label}>
       <option value="">{blank}</option>
@@ -200,6 +201,45 @@ export function RowReviewEditor({ field, onUpdate }: { field: FieldDefinition; o
         <input type="checkbox" checked={!!rv} onChange={(e) => set(e.target.checked ? { stages: [newStage(cols)] } : undefined)} aria-label="Rows reviewed stage by stage" />
         Rows are reviewed stage by stage (each row accepted / rejected on its own)
       </label>
+      {rv && (
+        <div className="flex flex-wrap gap-3">
+          <label className="flex items-center gap-1.5">
+            <input type="checkbox" checked={rv.approveWhenClosed !== false} onChange={(e) => set({ ...rv, approveWhenClosed: e.target.checked ? undefined : false })} aria-label="Every row closed approves the form" />
+            Every row closed approves the form
+          </label>
+          <label className="flex items-center gap-1.5">
+            <input type="checkbox" checked={!!rv.reviewerAddsRows} onChange={(e) => set({ ...rv, reviewerAddsRows: e.target.checked || undefined })} aria-label="Reviewers may add their own rows at any time" />
+            Reviewers may add their own rows at any time
+          </label>
+          <label className="flex items-center gap-1.5">
+            <input type="checkbox" checked={!!rv.sendEachRow} onChange={(e) => set({ ...rv, sendEachRow: e.target.checked || undefined })} aria-label="The filler sends each row on its own" />
+            The filler sends each row on its own as soon as it is done ("Send to …"), without submitting the form
+          </label>
+          <label className="flex items-center gap-1.5">
+            <input type="checkbox" checked={!!rv.wholeSet} onChange={(e) => set({ ...rv, wholeSet: e.target.checked || undefined })} aria-label="Each stage reviews the whole set" />
+            Each stage reviews the whole set (the next stage starts once every row has passed this one)
+          </label>
+          <label className="flex items-center gap-1.5">
+            <input type="checkbox" checked={!!rv.outsideView} onChange={(e) => set({ ...rv, outsideView: e.target.checked ? { roles: ['Vendor'], reviewersAs: 'MSIL' } : undefined })} aria-label="The vendor sees only send-backs" />
+            The vendor sees only send-backs, every reviewer as
+          </label>
+          {rv.outsideView && (
+            <input value={rv.outsideView.reviewersAs} onChange={(e) => set({ ...rv, outsideView: { ...rv.outsideView!, reviewersAs: e.target.value } })} className="w-24 rounded border border-[var(--color-border)] px-1.5 py-0.5 text-xs" aria-label="Reviewers shown to the vendor as" />
+          )}
+          <label className="flex items-center gap-1.5">
+            <input type="checkbox" checked={!!rv.acceptOnSubmit} onChange={(e) => set({ ...rv, acceptOnSubmit: e.target.checked || undefined, objectWhile: e.target.checked ? rv.objectWhile : undefined })} aria-label="Accepted on submit, the reviewer may object" />
+            Accepted on submit (what follows opens at once); the reviewer may object
+          </label>
+        </div>
+      )}
+      {rv?.acceptOnSubmit && (
+        <div className="pl-5">
+          <span className="block mb-1">The reviewer may object while (row and form values):</span>
+          <ConditionEditor value={rv.objectWhile} onChange={(objectWhile) => set({ ...rv, objectWhile })} env={{ fields: [...allFields, ...(field.columns ?? []).map((c) => ({ key: c.key, label: `${field.label} · ${c.label}`, type: c.type, options: c.options } as FieldDefinition))], params: [] }} />
+          <span className="block mt-2 mb-1">Send an accepted row back to the filler when (e.g. judged "Not closed" and a new plan is needed; empty = never):</span>
+          <ConditionEditor value={rv.reopenWhen} onChange={(reopenWhen) => set({ ...rv, reopenWhen: reopenWhen && (reopenWhen as any).items?.length !== 0 ? reopenWhen : undefined })} env={{ fields: [...allFields, ...(field.columns ?? []).map((c) => ({ key: c.key, label: `${field.label} · ${c.label}`, type: c.type, options: c.options } as FieldDefinition))], params: [] }} />
+        </div>
+      )}
       {rv?.stages.map((st, i) => (
         <div key={i} className="rounded border border-[var(--color-border)] bg-white p-2 space-y-1.5">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -213,7 +253,7 @@ export function RowReviewEditor({ field, onUpdate }: { field: FieldDefinition; o
             <input value={st.acceptValue} onChange={(e) => upd(i, { acceptValue: e.target.value })} className={`${sel} w-24`} aria-label={`Stage ${i + 1} accept value`} />
             <span>reject =</span>
             <input value={st.rejectValue} onChange={(e) => upd(i, { rejectValue: e.target.value })} className={`${sel} w-24`} aria-label={`Stage ${i + 1} reject value`} />
-            <button type="button" onClick={() => set(rv.stages.length > 1 ? { stages: rv.stages.filter((_, j) => j !== i) } : undefined)} className="ml-auto text-[var(--color-destructive)] hover:underline">remove stage</button>
+            <button type="button" onClick={() => set(rv.stages.length > 1 ? { ...rv, stages: rv.stages.filter((_, j) => j !== i) } : undefined)} className="ml-auto text-[var(--color-destructive)] hover:underline">remove stage</button>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
             <span>Columns this stage fills</span>
@@ -230,6 +270,22 @@ export function RowReviewEditor({ field, onUpdate }: { field: FieldDefinition; o
           <div className="flex flex-wrap items-center gap-1.5">
             <span>Comment sent back with a reject</span>
             {colPick(st.commentColumn, (commentColumn) => upd(i, { commentColumn }), `Stage ${i + 1} comment column`)}
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span>Also keep the decision in</span>
+            {colPick(st.recordTo?.column, (column) => upd(i, { recordTo: column ? { ...st.recordTo, column } : undefined }), `Stage ${i + 1} record decision column`, '(nowhere)')}
+            {st.recordTo && (
+              <>
+                <span>(once, when it is empty) on rows where</span>
+                {colPick(st.recordTo.when?.column, (column) => upd(i, { recordTo: { ...st.recordTo!, when: column ? { column, equals: st.recordTo!.when?.equals ?? [] } : undefined } }), `Stage ${i + 1} record when column`, '(any row)')}
+                {st.recordTo.when && (
+                  <>
+                    <span>is</span>
+                    <input value={(st.recordTo.when.equals ?? []).join(', ')} onChange={(e) => upd(i, { recordTo: { ...st.recordTo!, when: { ...st.recordTo!.when!, equals: e.target.value.split(',').map((x) => x.trim()).filter(Boolean) } } })} placeholder="e.g. Closed" className={`${sel} w-32`} aria-label={`Stage ${i + 1} record when values`} />
+                  </>
+                )}
+              </>
+            )}
           </div>
           <div className="space-y-1">
             <span>On reject the row goes to</span>
@@ -254,7 +310,7 @@ export function RowReviewEditor({ field, onUpdate }: { field: FieldDefinition; o
           </div>
         </div>
       ))}
-      {rv && <Button variant="secondary" size="sm" onClick={() => set({ stages: [...rv.stages, newStage(cols)] })}>+ Add stage</Button>}
+      {rv && <Button variant="secondary" size="sm" onClick={() => set({ ...rv, stages: [...rv.stages, newStage(cols)] })}>+ Add stage</Button>}
     </div>
   )
 }

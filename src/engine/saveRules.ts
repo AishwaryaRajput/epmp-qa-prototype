@@ -7,7 +7,7 @@
 import type { ActivityDefinition, ActivityEntry, GroupReview, ModelRecord, PartRecord, TemplateRow } from '../domain'
 import {
   canEditField, detectNotifyChanges, evaluateFieldChecks, evaluateFieldStates, fieldMissing, groupFieldKeys, isBlank, overrideRemovesDeviation, ruleExtra,
-  isBlankExtraRow,
+  isBlankExtraRow, rowRuleFor,
 } from './rules'
 import type { FieldState, RuleExtra } from './rules'
 import { evaluateCalculatedFields, evaluateValidationRules, getMilestoneMrd, resolveTrackedDates } from './index'
@@ -101,14 +101,19 @@ export function validateSave(
       if (m) issues.push({ field: f.key, message: m, severity: 'block' })
     }
     // Required columns of a plain table (e.g. a reason per rejected item): every row the persona fills needs them.
+    const rowRule = rowRuleFor(activity, values, extra)
     // Tables reviewed row by row check their cells per stage instead (engine/rowReview.missingRequiredCells).
     for (const f of activity.fields) {
       if (f.type !== 'table' || f.rowReview || f.dataOnly || (only && !only.has(f.key))) continue
       const st = states[f.key]
       if (st?.visible === false || !vis[f.key]?.visible || !canEditField(f, opts.persona, entry, st, inGroup.has(f.key))) continue
       const rows: Record<string, any>[] = Array.isArray(values[f.key]) ? values[f.key] : []
-      const req = (f.columns ?? []).filter((c) => c.required && (c.enteredBy ?? f.enteredBy) === opts.persona)
-      const bad = rows.map((r, i) => ({ sl: r?._sl ?? i + 1, miss: isBlankExtraRow(f, r, i) ? [] : req.filter((c) => isBlank(r?.[c.key])).map((c) => (c.group ? `${c.group} ${c.label}` : c.label)) })).filter((x) => x.miss.length)
+      // Required always, or on a row where its "mandatory on a row when" holds (e.g. a delay reason when the target is missed).
+      const mine = (f.columns ?? []).filter((c) => (c.required || c.requiredRule) && (c.enteredBy ?? f.enteredBy) === opts.persona)
+      // A cell its row lock keeps closed (TableColumn.lockRule, e.g. waiting for MSIL's decisions) is not owed yet.
+      const reqOn = (c: (typeof mine)[number], r: Record<string, any>) => (c.required || (!!c.requiredRule && rowRule(c.requiredRule, r))) && (!c.showRule || rowRule(c.showRule, r)) && !(c.lockRule && rowRule(c.lockRule, r))
+      // Earlier rows of a "latest row only" table are history: only the latest one can still be completed.
+      const bad = rows.map((r, i) => ({ sl: r?._sl ?? i + 1, miss: isBlankExtraRow(f, r, i) || (f.lockEarlierRows && i < rows.length - 1) ? [] : mine.filter((c) => reqOn(c, r) && isBlank(r?.[c.key])).map((c) => (c.group ? `${c.group} ${c.label}` : c.label)) })).filter((x) => x.miss.length)
       if (bad.length) issues.push({ field: f.key, message: `${f.label}: fill ${bad[0].miss.join(', ')} on row ${bad.map((x) => x.sl).join(', ')}`, severity: 'block' })
     }
   }

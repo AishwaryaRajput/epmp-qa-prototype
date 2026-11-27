@@ -1,10 +1,12 @@
 import { Icon as FbIcon } from '../../components/Icon'
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
-import type { ActivityDefinition, FieldDefinition, ActivityEntry, TemplateRow, PartRecord } from '../../domain'
+import type { ActivityDefinition, FieldDefinition, ActivityEntry, TemplateRow, PartRecord, GroupReview } from '../../domain'
 import type { RuleExtra } from '../../engine'
 import { makeEntryId } from '../../domain'
+import { showDate } from '../../components/showDate'
 import { useQAStore } from '../../store/qaStore'
 import { usePersonaStore } from '../../store/personaStore'
+import type { PersonaId } from '../../store/personaStore'
 import { fetchFromEnovia, fetchFromSap, fetchFromEdoc, fetchFromRegApp } from '../../mock'
 import {
   evaluateRules,
@@ -16,6 +18,7 @@ import {
   resolveInstanceDates,
   resolveTrackedDates,
   getMilestoneMrd,
+  enteredDates,
   getPicOn,
   getReleaseState,
   latestReturn,
@@ -31,29 +34,44 @@ import {
   overrideAllowed,
   openLoopMessage,
   loopsSentWithForm,
+  loopsAwaitingFiller,
+  sendBackDue,
   openReviewLoops,
   pulledTableRows,
   rowsFromCount,
   startReview,
   decideRow,
+  objectable,
+  cellOwner,
+  objectToRow,
   decisionStatus,
   hasReviewRows,
   returnOpenRows,
   reviewEntryState,
   reviewFields,
   rowStage,
+  newRowFor,
   rowRuleFor,
+  approveAllowed,
   fillAfterAcceptOpen,
   entryCellsOpen,
   deviationMissing,
+  rowsAwaiting,
+  raisedAnswers,
+  cascadeRisk,
+  applyCalcFields,
+  type CascadeRisk,
 } from '../../engine'
 import { fmtDate, fieldVisibleToPersona, DEMO_TODAY, canMarkNotApplicable, canReverseNotApplicable, toRygStatus } from '../scope'
 import { getFieldRenderer } from '../../components/FieldRenderer'
 import { Button, StatusPill, Modal, Tabs, ApplicabilityDialog, RygDot, PersonaSwitcher } from '../../components'
+import { OutsideViewContext } from '../../components/FieldExtras'
 import type { TabItem } from '../../components/Tabs'
 import { DeviationPopup } from './DeviationPopup'
 import { GroupReviewPanel } from './GroupReviewPanel'
 import { HistoryTimeline } from './HistoryTimeline'
+import { RoundStatusCounts } from '../../components/RowStatusCounts'
+import { historyFor } from '../../engine/changeLog'
 import { DelayReasonBlock } from '../delay/DelayReasonBlock'
 import { DocumentsTab } from './DocumentsTab'
 import { UploadReport } from '../excel/UploadReport'
@@ -93,21 +111,21 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
 
   const part = parts.find((p) => p.partNo === partNo)
   const entryId = makeEntryId(row.id, partNo)
-  const entry = entries.find((e) => e.id === entryId)
+  const storedEntry = entries.find((e) => e.id === entryId)
 
   // Milestone MRD of this part's model, and the planned dates resolved from the row's offsets
   const model = part ? models.find((m) => m.name === part.model) : undefined
   const milestoneMrd = getMilestoneMrd(model, row.milestoneId)
   const templateDates = resolveInstanceDates(row, model, activity, part)
   // Tracked dates follow a vendor timeline when one is set (and the activity allows it).
-  const dates = resolveTrackedDates(row, model, entry, activity, part)
+  const dates = resolveTrackedDates(row, model, storedEntry, activity, part)
 
-  const [localValues, setLocalValues] = useState<Record<string, any>>(entry?.values ?? {})
+  const [localValues, setLocalValues] = useState<Record<string, any>>(storedEntry?.values ?? {})
   // The open form always follows the stored record: when it changes (another role's decision, a loop that clears or
   // reopens fields, a new cycle, a send-back), every field this person has not edited takes the stored value; their own
   // unsaved edits stay. After their own save, or a switch of role, the form takes the stored values in full — so a
   // later save can never write old values back, and every role sees the current state.
-  const storeValues = entry?.values
+  const storeValues = storedEntry?.values
   const [baseValues, setBaseValues] = useState(storeValues)
   const [adoptNext, setAdoptNext] = useState(false)
   const [seenPersona, setSeenPersona] = useState(currentPersona)
@@ -150,12 +168,26 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
   const [devTarget, setDevTarget] = useState('')
 
   // Context every rule evaluator reads: MRD, planned dates, the part and the field-group review state.
-  const extra = useMemo(() => ruleContext(activity, row, part, entry, model), [activity, row, part, entry, model])
+  const extra = useMemo(() => ruleContext(activity, row, part, storedEntry, model), [activity, row, part, storedEntry, model])
   const formFields = useMemo(() => withMasterLists(activity.fields, masterLists), [activity.fields, masterLists])
   // Same order everywhere: calculations first, then visible / mandatory / read-only.
   const evaluated = useMemo(() => evaluateRules(activity, localValues, part, extra), [activity, localValues, part, extra])
   const conditionalState = evaluated.states
   const calculatedValues = evaluated.values
+  // The vendor's turn opens as soon as the form's own values hand it back (ActivityDefinition.sendBackWhen), e.g. the
+  // Actual OT date just made the round Non-OT: the vendor fills that round's reasons now, with no save in between. It
+  // stays open until the stored state changes (their save or submit returns the form first, see handOverToFiller).
+  const vendorTurnNow = currentPersona === 'Vendor' && !!storedEntry && !storedEntry.notApplicable &&
+    (storedEntry.validationState === 'Submitted' || storedEntry.validationState === 'Approved') && sendBackDue(activity, calculatedValues, extra)
+  const turnKey = `${storedEntry?.validationState}|${storedEntry?.history?.filter((h) => h.action !== 'Saved').length ?? 0}|${currentPersona}`
+  const [turnOpen, setTurnOpen] = useState<string | null>(null)
+  if (vendorTurnNow && turnOpen !== turnKey) setTurnOpen(turnKey)
+  const vendorTurn = turnOpen === turnKey && currentPersona === 'Vendor'
+  const entry = vendorTurn && storedEntry ? { ...storedEntry, validationState: 'Sent back' as const } : storedEntry
+  /** Before the vendor's save / submit in that turn: the form goes back to them first (as the save would). */
+  function handOverToFiller() {
+    if (vendorTurn) transitionEntryState(entryId, 'Send back', activity.sendBackWhen?.comment, 'System')
+  }
   const [storeIssues, setStoreIssues] = useState<string[]>([])
 
   // Sum-matching rules from the Builder: shown live, and they block Save / Submit while broken.
@@ -239,8 +271,9 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
   const actualBeyondMrd = useMemo(() => deviationRequired(activity, localValues, extra), [activity, localValues, extra])
   // Nothing entered for the deviation yet: no "Deviation raised" answer (when the activity asks it), or a Yes without an E-Doc number.
   const devRaisedKey = activity.deviation?.raisedField
+  const devAnswers = activity.deviation ? raisedAnswers(activity.deviation) : undefined
   const isBlankEdoc = !activity.deviation || (devRaisedKey
-    ? !localValues[devRaisedKey] || (localValues[devRaisedKey] === 'Y' && !localValues[activity.deviation.edocField])
+    ? !localValues[devRaisedKey] || (localValues[devRaisedKey] === devAnswers!.yes && !localValues[activity.deviation.edocField])
     : !localValues[activity.deviation.edocField])
   // Who enters the E-Doc number is the activity's setting (default PIC), not a fixed role.
   const devEnteredBy = activity.deviation?.enteredBy ?? 'PIC'
@@ -261,17 +294,43 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
     })
   }, [])
 
-  // Fields set to fetch on open (FieldDefinition.autoFetch): fetched once per open while still blank, one retry if the
-  // service does not answer.
+  // MRD is the deciding date: a role named in the activity's "MRD alert" setting (default the vendor) who picks a date
+  // after the MRD is asked to keep it or change it, so a date beyond MRD is a conscious choice.
+  const [mrdAlert, setMrdAlert] = useState<{ key: string; prev: any; date: string; days: number } | null>(null)
+  const alertRoles = activity.mrdAlertRoles ?? ['Vendor']
+  // Cascading delay (activity.cascade): a step date that makes the later ones late raises a risk call-out.
+  const [cascadeAlert, setCascadeAlert] = useState<CascadeRisk | null>(null)
+  const handleFieldChangeChecked = (key: string, value: any) => {
+    const prev = localValues[key]
+    handleFieldChange(key, value)
+    if (activity.cascade?.steps.some((s) => s.actual === key || s.planned === key)) {
+      const before = cascadeRisk(activity, applyCalcFields(activity, localValues, extra))
+      const after = cascadeRisk(activity, applyCalcFields(activity, { ...localValues, [key]: value }, extra))
+      if (after && after.days > (before?.days ?? 0)) setCascadeAlert(after)
+    }
+    if (!milestoneMrd || !alertRoles.includes(currentPersona as PersonaId)) return
+    const f = activity.fields.filter((x) => x.key === key)
+    const before = new Set(enteredDates(f, { [key]: prev }).map((d) => `${d.row ?? ''}|${d.column ?? ''}|${d.date}`))
+    const added = enteredDates(f, { [key]: value }).filter((d) => !before.has(`${d.row ?? ''}|${d.column ?? ''}|${d.date}`) && d.date > milestoneMrd)
+    if (added.length) {
+      const date = added[0].date
+      setMrdAlert({ key, prev, date, days: Math.round((Date.parse(date) - Date.parse(milestoneMrd)) / 86400000) })
+    }
+  }
+
+  // Fields set to fetch on open (FieldDefinition.autoFetch): fetched once per open while still blank, retried if the
+  // service does not answer (a feeder kept off the form has no Refresh button, so it gets more tries).
   const autoFetched = useRef<Set<string>>(new Set())
   useEffect(() => {
     for (const f of activity.fields) {
       if (!f.autoFetch || autoFetched.current.has(f.key)) continue
-      if (conditionalState[f.key]?.visible === false) continue
+      // A feeder kept off the form (e.g. a target date shown inside a table row) is still fetched.
+      if (conditionalState[f.key]?.visible === false && !f.hiddenFromForm) continue
       const v = localValues[f.key]
       if (v !== undefined && v !== null && v !== '') continue
       autoFetched.current.add(f.key)
-      void handleFetchField(f).then((ok) => { if (!ok) void handleFetchField(f) })
+      const tries = f.hiddenFromForm ? 4 : 2
+      void (async () => { for (let i = 0; i < tries; i++) if (await handleFetchField(f)) return })()
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activity, conditionalState])
@@ -342,6 +401,7 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
 
   function handleSave() {
     if (!validateForm()) return
+    handOverToFiller()
     if (!persist(localValues)) return
     // Once the form itself is submitted / approved there is no Submit left, so Save sends the role's loops instead.
     if (entry && entry.validationState !== 'Draft' && entry.validationState !== 'Sent back') sendLoopsWithForm()
@@ -351,6 +411,12 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
   /** Sends the review loops this role fills with the form (GroupReview.separateSubmit off) to their reviewer. */
   function sendLoopsWithForm() {
     for (const g of loopsSentWithForm(activity, calculatedValues, extra, currentPersona)) submitGroup(row.id, partNo, g.id, currentPersona)
+  }
+  /** RowReview.sendEachRow: the filler sends one finished row to its reviewer now (the form's other edits are saved with it). */
+  function sendOneRow(fieldKey: string, rowIndex: number) {
+    handOverToFiller()
+    const values = startReview(activity, localValues, entry?.values, undefined, { field: fieldKey, rows: [rowIndex] })
+    if (persist(values)) setLocalValues(values)
   }
   /** Saves the form without the submit checks (used by the group-review panel). */
   function saveValuesOnly(values: Record<string, any>): boolean {
@@ -364,6 +430,8 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
   // Generic: any blocking rule (sum rules, field checks) or a required cell the current persona owns in a row-review table.
   // Open review loops (in review, rejected, or opened but not submitted) hold up Submit and Approve.
   const loopBlock = useMemo(() => openLoopMessage(activity, calculatedValues, extra), [activity, calculatedValues, extra])
+  // "Approve only when …" (ActivityDefinition.approveWhen), e.g. not while the case is still open.
+  const canApprove = useMemo(() => approveAllowed(activity, localValues, extra), [activity, localValues, extra])
   // For this role's own Submit: loops it sends with the form (and loops already with the reviewer) do not hold it up.
   const submitLoopBlock = useMemo(() => openLoopMessage(activity, calculatedValues, extra, currentPersona, true), [activity, calculatedValues, extra, currentPersona])
   const submitBlockReason = useMemo(() => {
@@ -378,6 +446,21 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
     // Every mandatory field this role fills: Submit stays disabled, and this line says what is still missing.
     const missing = validateSave(activity, entry, localValues, part, extra, { persona: currentPersona, mandatory: true, fieldVisible: (f) => fieldVisibleToPersona(f, currentPersona) }).issues.find((i) => i.severity === 'block')
     if (missing) return missing.message
+    // A Submit carries something of this role's own (as the My Work grid asks): nothing entered yet → nothing to submit.
+    const blank = (v: unknown) => v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0)
+    const own = activity.fields.some((f) => {
+      if (f.dataOnly || f.source === 'calculated' || conditionalState[f.key]?.visible === false || !fieldVisibleToPersona(f, currentPersona)) return false
+      if (f.type === 'table') {
+        const rows: Array<Record<string, any>> = Array.isArray(localValues[f.key]) ? localValues[f.key] : []
+        return rows.some((r) => (f.columns ?? []).some((c) => !c.calc && !c.autoFill && cellOwner(f, c, r) === currentPersona && !blank(r[c.key])))
+      }
+      return (f.enteredBy === currentPersona || (f.alsoEditableBy ?? []).includes(currentPersona as never)) && !blank(localValues[f.key])
+    })
+    // (An activity with no input at all — its data comes from the system — is confirmed as it is.)
+    if (!own && activity.fields.some((f) => !f.dataOnly && f.source !== 'calculated' && f.enteredBy === currentPersona)) {
+      const anyOpen = activity.fields.some((f) => f.enteredBy === currentPersona && !f.dataOnly && conditionalState[f.key]?.visible !== false && fieldVisibleToPersona(f, currentPersona))
+      return anyOpen ? 'Nothing entered yet: fill your part of the form first.' : 'Nothing for you to fill yet: waiting for MSIL / system data.'
+    }
     return null
   }, [submitLoopBlock, activity, ruleViolations, conditionalState, localValues, currentPersona, entry, extra, part])
   // Sum checks on a table's rows are shown as one line under that table (not in the box at the top).
@@ -412,7 +495,9 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
   function doSubmit() {
     if (submitBlockReason) return
     if (!validateForm()) return
-    const finalValues = startReview(activity, localValues)
+    // The history of each row going (back) to review names what the filler changed since the stored values.
+    handOverToFiller()
+    const finalValues = startReview(activity, localValues, entry?.values)
     if (!persist(finalValues)) return
     sendLoopsWithForm()
     transitionEntryState(entryId, 'Submit', undefined, currentPersona)
@@ -424,24 +509,67 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
 
   // Row-review activities (PP-03): decisions are taken per point, never on the whole part.
   const reviewField = reviewFields(activity)[0]
+  // An outside role (RowReview.outsideView, e.g. the Vendor on SOR) sees every reviewer under one name ("MSIL").
+  const outsideAs = (activity.outsideView?.roles.includes(currentPersona as PersonaId) ? activity.outsideView.reviewersAs : undefined)
+    ?? reviewFields(activity).find((f) => f.rowReview?.outsideView?.roles.includes(currentPersona as PersonaId))?.rowReview?.outsideView?.reviewersAs
   const rowReviewActive = hasReviewRows(activity, localValues)
   const decisionInfo = reviewField && rowReviewActive
     ? decisionStatus(reviewField, localValues[reviewField.key] ?? [], currentPersona)
     : { awaiting: [] as number[], missing: '' }
+  // Rows accepted on submit that the reviewer has now objected to (RowReview.acceptOnSubmit): they go back to the vendor.
+  const objections = (() => {
+    const rv = reviewField?.rowReview
+    if (!reviewField || !rv?.acceptOnSubmit) return { rows: [] as number[], missing: '' }
+    const st = rv.stages[rv.stages.length - 1]
+    const rule = rowRuleFor(activity, calculatedValues, extra)
+    const rows: Array<Record<string, any>> = localValues[reviewField.key] ?? []
+    const idx = rows.flatMap((r, i) => (objectable(reviewField, r, currentPersona, rule) && r[st.decisionColumn] === st.rejectValue ? [i] : []))
+    const err = idx.map((i) => objectToRow(reviewField, rows[i], currentPersona, rows[i]).error).find(Boolean)
+    return { rows: idx, missing: err ?? '' }
+  })()
 
   function syncReviewState(values: Record<string, any>) {
     const s = reviewEntryState(activity, values)
+    // The save itself may already have returned the form (ActivityDefinition.sendBackWhen).
+    if (s === 'Sent back' && useQAStore.getState().entries.find((e) => e.id === entryId)?.validationState === 'Sent back') return
     if (s === 'Sent back') transitionEntryState(entryId, 'Send back', 'Points sent back to the vendor', currentPersona)
     else if (s === 'Approved') transitionEntryState(entryId, 'Approve', undefined, currentPersona)
   }
 
+  /**
+   * The reviewer's one button on item reviews says what will happen: "Send back 2 points" when any item has ✕,
+   * "Approve" when the decisions close the form, "Send to vendor" when they hand the form back (e.g. their own new
+   * points), else "Accept 3 points".
+   */
+  const reviewOutcomeLabel = (() => {
+    if (!reviewField || (decisionInfo.awaiting.length === 0 && objections.rows.length === 0)) return ''
+    const rv = reviewField.rowReview!
+    const nounOf = (n: number) => `${n} ${reviewField.rowNoun ?? 'item'}${n === 1 ? '' : 's'}`
+    if (decisionInfo.awaiting.length === 0) return `Send back ${nounOf(objections.rows.length)}`
+    const st = rv.stages.find((s) => s.role === currentPersona)
+    if (!st) return ''
+    const rows: Array<Record<string, any>> = localValues[reviewField.key] ?? []
+    const noun = reviewField.rowNoun ?? 'item'
+    const plural = (n: number) => `${n} ${noun}${n === 1 ? '' : 's'}`
+    const rejected = decisionInfo.awaiting.filter((i) => rows[i]?.[st.decisionColumn] === st.rejectValue).length + objections.rows.length
+    if (rejected > 0) return `Send back ${plural(rejected)}`
+    const next = rows.map((r, i) => (decisionInfo.awaiting.includes(i) ? decideRow(reviewField, r, currentPersona, r).row ?? r : r))
+    const values = { ...calculatedValues, [reviewField.key]: next }
+    if (reviewEntryState(activity, values) === 'Approved' && approveAllowed(activity, values, extra)) return 'Approve'
+    if (sendBackDue(activity, values, extra)) return 'Send to vendor'
+    return `Accept ${plural(decisionInfo.awaiting.length)}`
+  })()
+
   function handleSubmitDecisions() {
-    if (!reviewField || decisionInfo.missing || decisionInfo.awaiting.length === 0) return
+    if (!reviewField || decisionInfo.missing || objections.missing || (decisionInfo.awaiting.length === 0 && objections.rows.length === 0)) return
     const rv = reviewField.rowReview!
     const stageIdx = rv.stages.findIndex((s) => s.role === currentPersona)
     if (stageIdx < 0) return
     const rows: Array<Record<string, any>> = localValues[reviewField.key] ?? []
-    const next = rows.map((r) => (rowStage(r, rv) === stageIdx ? decideRow(reviewField, r, currentPersona, r).row ?? r : r))
+    // Only the rows awaiting this role (with "whole set", rows held for an earlier stage wait).
+    const awaiting = new Set(rowsAwaiting(reviewField, rows, currentPersona))
+    const objected = new Set(objections.rows)
+    const next = rows.map((r, i) => (objected.has(i) ? objectToRow(reviewField, r, currentPersona, r).row ?? r : rowStage(r, rv) === stageIdx && awaiting.has(i) ? decideRow(reviewField, r, currentPersona, r).row ?? r : r))
     const values = { ...localValues, [reviewField.key]: next }
     if (!persist(values)) return
     setLocalValues(values)
@@ -449,7 +577,7 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
   }
 
   function handleApprove() {
-    if (loopBlock) return
+    if (loopBlock || !canApprove) return
     // A deviation answered only in the pop-up (not form fields) must be complete before Approve.
     const devMiss = deviationMissing(activity, calculatedValues, extra)
     if (devMiss) { setStoreIssues([devMiss]); setShowDeviation(true); return }
@@ -461,12 +589,23 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
     setPicComment('')
   }
 
+  /** Reviewer: saves its part (e.g. its NG points) and sends the form to the filler to complete the loop. */
+  function handleSendToFiller(loops: GroupReview[]) {
+    if (!validateForm()) return
+    if (!persist(localValues)) return
+    if (entry && entry.validationState !== 'Draft' && entry.validationState !== 'Sent back') {
+      transitionEntryState(entryId, 'Send back', loops.map((g) => `${g.label}: ${g.fillerRole} to complete and submit to ${g.reviewerRole}`).join(' · '), currentPersona)
+    }
+  }
   function handleSendBack() {
     // A form with a row review (SOR points): the rows still open go back to the Vendor too, to be corrected and resubmitted.
     if (rowReviewActive) {
       const values = returnOpenRows(activity, localValues, currentPersona, sendBackComment.trim() || 'Sent back with the form')
       if (!persist(values)) return
       setLocalValues(values)
+    } else if (JSON.stringify(localValues) !== JSON.stringify(storeValues ?? {})) {
+      // What the PIC entered before sending back (e.g. MSIL verification: Not implemented) goes with it.
+      saveValuesOnly(localValues)
     }
     transitionEntryState(entryId, 'Send back', sendBackComment, currentPersona)
     setSendBackComment('')
@@ -541,7 +680,7 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
     { id: 'actions', label: `Actions (${actions.length})` },
     { id: 'deviations', label: `Deviations (${(entry?.deviations ?? []).length})` },
     ...(activity.canReferenceOtherActivities ? [{ id: 'refs', label: `References (${refs.length})` }] : []),
-    { id: 'history', label: `History (${entry?.history?.length ?? 0})` },
+    { id: 'history', label: `History (${historyFor(entry?.history ?? [], currentPersona).length})` },
   ]
 
   // ── Excel template for this part's form ──
@@ -690,6 +829,7 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
   }
 
   return (
+    <OutsideViewContext.Provider value={{ viewer: currentPersona, othersAs: outsideAs }}>
     <>
       <div className="fixed inset-0 z-40 bg-black/30" onClick={onClose} />
 
@@ -902,12 +1042,30 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
             </div>
           )}
 
+          {activeTab === 'form' && !isNa && entryState !== 'Approved' && (() => {
+            // At risk from a cascading delay: this activity's own late step, or an upstream activity of the same part
+            // (e.g. OT's tool steps for the Part inspection).
+            const mine = activity.cascade ? cascadeRisk(activity, applyCalcFields(activity, localValues, extra)) : undefined
+            const up = activities.filter((a) => a.cascade?.downstream?.includes(activity.id)).map((a) => {
+              const e = entries.find((x) => x.activityId === a.id && x.partNo === partNo && !x.notApplicable)
+              const r = e ? cascadeRisk(a, applyCalcFields(a, e.values ?? {}, { part: part as unknown as Record<string, any> })) : undefined
+              return r ? { r, name: a.name } : undefined
+            }).find(Boolean)
+            const risk = mine ? { r: mine, name: '' } : up
+            if (!risk) return null
+            return (
+              <div className="mb-3 rounded-lg border border-[#fdba74] bg-[#fff7ed] px-3 py-2 text-xs text-[#9a3412]" data-testid="at-risk-banner">
+                <span className="font-semibold">At risk:</span> {risk.name ? `${risk.name} — ` : ''}{risk.r.from} is {risk.r.days} day{risk.r.days === 1 ? '' : 's'} late
+                {risk.r.impacted.length ? `; ${risk.r.impacted.map((i) => i.label).join(', ')} ${risk.r.impacted.length === 1 ? 'moves' : 'move'} with it` : ''}{risk.name ? '; this activity may slip too.' : '.'}
+              </div>
+            )
+          })()}
           {activeTab === 'form' && entryState === 'Sent back' && !isNa && (() => {
             // Why the form came back: the last send-back, with its comment, so the correction can be made and resubmitted.
             const sb = [...(entry?.history ?? [])].reverse().find((h) => h.action === 'Sent back')
             return (
               <div className="mb-3 rounded-lg border border-[#fcd34d] bg-[#fffbeb] px-3 py-2 text-xs text-[#92400e]" data-testid="sent-back-banner">
-                <span className="font-semibold">Sent back{sb?.persona ? ` by ${sb.actorName || sb.persona}` : ''}</span>{sb?.comment ? `: ${sb.comment}` : ''} — correct and submit again.
+                <span className="font-semibold">Sent back{sb?.persona ? ` by ${outsideAs ?? (sb.actorName || sb.persona)}` : ''}</span>{sb?.comment ? `: ${sb.comment}` : ''} — correct and submit again.
               </div>
             )
           })()}
@@ -957,7 +1115,7 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
             <div className="mb-3 flex items-center gap-2 rounded-lg border border-[#fde68a] bg-[#fffbeb] px-3 py-2 text-xs text-[#92400e]">
               <span className="mr-auto" data-testid="deviation-banner">
                 {activity.deviation.title ?? 'Deviation required'}
-                {activity.deviation.raisedField && localValues[activity.deviation.raisedField] ? ` · Deviation raised: ${localValues[activity.deviation.raisedField] === 'Y' ? 'Yes' : 'No'}` : ''}
+                {activity.deviation.raisedField && localValues[activity.deviation.raisedField] ? (localValues[activity.deviation.raisedField] === devAnswers?.no ? ' · Deviation pending' : ` · Deviation raised: ${localValues[activity.deviation.raisedField]}`) : ''}
                 {localValues[activity.deviation.edocField] ? ` · E-Doc ${localValues[activity.deviation.edocField]}` : ''}
                 {activity.deviation.statusField && localValues[activity.deviation.statusField] ? ` · ${localValues[activity.deviation.statusField]}` : ''}
               </span>
@@ -979,12 +1137,13 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
               milestoneMrd={milestoneMrd}
               entry={entry}
               localValues={localValues}
+              calcValues={calculatedValues}
               visibleFields={visibleFields}
               conditionalState={conditionalState}
               fetchState={fetchState}
               fieldErrors={fieldErrors}
               currentPersona={isNa ? '' : currentPersona}
-              onFieldChange={handleFieldChange}
+              onFieldChange={handleFieldChangeChecked}
               onFetchField={handleFetchField}
               activity={activity}
               templateRowId={row.id}
@@ -992,11 +1151,12 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
               extra={extra}
               inGroupKeys={inGroupKeys}
               saveValues={saveValuesOnly}
+              sendRows={isNa ? undefined : sendOneRow}
               tableIssues={tableIssues}
             />
           )}
           {activeTab === 'history' && (
-            <HistoryTimeline history={entry?.history ?? []} />
+            <HistoryTimeline history={historyFor(entry?.history ?? [], currentPersona).map((h) => (outsideAs && h.persona !== currentPersona ? { ...h, persona: outsideAs as PersonaId, actorName: undefined } : h))} />
           )}
           {activeTab === 'ng' && (
             <div className="space-y-3">
@@ -1257,18 +1417,21 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
         {/* Footer */}
         <div className="border-t border-[var(--color-border)] px-5 py-3 flex-shrink-0 max-lg:sticky max-lg:bottom-0 max-lg:mt-auto max-lg:bg-white max-sm:px-4">
           {/* Reviewer decision submission (PIC, SIC, DPM) */}
-          {rowReviewActive && !isNa && (currentPersona === 'PIC' || currentPersona === 'SIC' || currentPersona === 'DPM') && (
+          {(rowReviewActive || objections.rows.length > 0) && !isNa && (currentPersona === 'PIC' || currentPersona === 'SIC' || currentPersona === 'DPM') && (
             <div className="mb-3 space-y-1">
-              <Button
-                variant="primary"
-                size="sm"
-                onClick={handleSubmitDecisions}
-                disabled={decisionInfo.awaiting.length === 0 || !!decisionInfo.missing}
-              >
-                Submit decisions
-              </Button>
-              {decisionInfo.missing && <p className="text-[11px] text-rose-600 font-medium">{decisionInfo.missing}</p>}
-              {decisionInfo.awaiting.length === 0 && (
+              {(decisionInfo.awaiting.length > 0 || objections.rows.length > 0) && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={handleSubmitDecisions}
+                  disabled={!!decisionInfo.missing || !!objections.missing}
+                  data-testid="review-submit"
+                >
+                  {reviewOutcomeLabel}
+                </Button>
+              )}
+              {(decisionInfo.missing || objections.missing) && <p className="text-[11px] text-rose-600 font-medium">{decisionInfo.missing || objections.missing}</p>}
+              {decisionInfo.awaiting.length === 0 && objections.rows.length === 0 && !reviewField?.rowReview?.acceptOnSubmit && (
                 <p className="text-[11px] text-[var(--color-muted)]">No points are waiting for your decision.</p>
               )}
               {isSubmitted && isVendorActivity && reviewField?.rowReview?.stages[0]?.role === currentPersona && (
@@ -1278,7 +1441,7 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
               )}
             </div>
           )}
-          {isPic && isSubmitted && !rowReviewActive && (
+          {isPic && isSubmitted && !rowReviewActive && objections.rows.length === 0 && (
             <div className="mb-3">
               <label className="text-xs font-medium text-[var(--color-muted)] block mb-1">
                 Comment (optional)
@@ -1291,7 +1454,8 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
                 className="w-full border border-[var(--color-border)] rounded px-2.5 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-[var(--color-accent)] mb-2"
               />
               <div className="flex flex-wrap gap-2">
-                <Button variant="primary" size="sm" onClick={handleApprove} disabled={!!loopBlock}><FbIcon name="check" size={14} className="mr-1" />Approve</Button>
+                {canApprove && <Button variant="primary" size="sm" onClick={handleApprove} disabled={!!loopBlock}><FbIcon name="check" size={14} className="mr-1" />Approve</Button>}
+                {!canApprove && activity.approveHint && <span className="w-full text-[11px] text-[var(--color-muted)]" data-testid="approve-hint">{activity.approveHint}</span>}
                 <Button variant="secondary" size="sm" onClick={handlePicEdit}><FbIcon name="pen" size={14} className="mr-1" />Edit</Button>
                 <Button variant="danger" size="sm" onClick={() => setShowSendBackModal(true)}><FbIcon name="undo" size={14} className="mr-1" />Send back</Button>
                 {activity.trackNgRounds && (
@@ -1300,7 +1464,7 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
                   </Button>
                 )}
               </div>
-              {loopBlock && <p className="mt-1 text-[11px] font-medium text-rose-600">Approve is blocked. {loopBlock}</p>}
+              {loopBlock && loopsAwaitingFiller(activity, calculatedValues, extra, currentPersona).length === 0 && <p className="mt-1 text-[11px] font-medium text-rose-600">Approve is blocked. {loopBlock}</p>}
             </div>
           )}
           {activity.trackNgRounds && openNgRound && entryState !== 'Approved' && !isNa && (
@@ -1329,11 +1493,19 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
             </div>
           )}
 
-          {!canVendorEdit && !canPicEnter && !isNa && ((!rowReviewActive && visibleFields.some((f) => canEditField(f, currentPersona, entry, conditionalState[f.key], inGroupKeys.has(f.key)))) || fillAfterAcceptOpen(activity, localValues, currentPersona) || (rowReviewActive && entryCellsOpen(activity, localValues, currentPersona, entry?.validationState)) || (rowReviewActive && visibleFields.some((f) => f.type !== 'table' && canEditField(f, currentPersona, entry, conditionalState[f.key], inGroupKeys.has(f.key))))) && (
+          {/* With items to decide, the reviewer's one button above also saves what they typed (no second button). */}
+          {!canVendorEdit && !canPicEnter && !isNa && !(rowReviewActive && decisionInfo.awaiting.length > 0 && currentPersona !== 'Vendor') && ((!rowReviewActive && visibleFields.some((f) => canEditField(f, currentPersona, entry, conditionalState[f.key], inGroupKeys.has(f.key)))) ||
+            // The reviewer's own columns of the filler's table (e.g. the PIC's side of a Vendor | PIC split).
+            (currentPersona !== 'Vendor' && visibleFields.some((f) => f.type === 'table' && !f.rowReview && !conditionalState[f.key]?.readOnly && (f.columns ?? []).some((c) => c.enteredBy === currentPersona))) || fillAfterAcceptOpen(activity, localValues, currentPersona) || (rowReviewActive && entryCellsOpen(activity, localValues, currentPersona, entry?.validationState)) || (rowReviewActive && visibleFields.some((f) => f.type !== 'table' && canEditField(f, currentPersona, entry, conditionalState[f.key], inGroupKeys.has(f.key))))) && (
             <div className="mb-2">
               {/* A correction that goes back for review (a rejected or open loop this role fills) is a resubmission. */}
               {(() => {
                 const resend = loopsSentWithForm(activity, calculatedValues, extra, currentPersona)
+                const handOver = loopsAwaitingFiller(activity, calculatedValues, extra, currentPersona)
+                if (handOver.length > 0) return <Button variant="primary" size="sm" onClick={() => handleSendToFiller(handOver)}>Send to {handOver[0].fillerRole === 'Vendor' ? 'vendor' : handOver[0].fillerRole}</Button>
+                // This save returns the form to the vendor (e.g. the PIC's NG points need the vendor's plan).
+                // (With decisions to take, "Submit decisions" sends them and the new points together.)
+                if (currentPersona !== 'Vendor' && decisionInfo.awaiting.length === 0 && (entryState === 'Submitted' || entryState === 'Approved') && sendBackDue(activity, calculatedValues, extra)) return <Button variant="primary" size="sm" onClick={handleSave}>Send to vendor</Button>
                 return resend.length > 0
                   ? <Button variant="primary" size="sm" onClick={handleSave}>Submit to {resend[0].reviewerRole}</Button>
                   : <Button variant="secondary" size="sm" onClick={handleSave}>Save changes</Button>
@@ -1450,7 +1622,41 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
         />
       </Modal>
 
+      {cascadeAlert && (
+        <Modal open onClose={() => setCascadeAlert(null)} title="Risk: cascading delay" size="sm"
+          footer={<Button variant="primary" size="sm" onClick={() => setCascadeAlert(null)}>OK</Button>}>
+          <div className="text-sm text-[var(--color-text)]" data-testid="cascade-alert">
+            <p>{cascadeAlert.from} is {cascadeAlert.days} day{cascadeAlert.days === 1 ? '' : 's'} later than planned. The later steps move with it:</p>
+            <ul className="mt-2 list-disc pl-5 text-[13px]">
+              {cascadeAlert.impacted.map((i) => (
+                <li key={i.label}>{i.label}{i.planned ? `: planned ${showDate(i.planned)} → now about ${showDate(i.expected ?? '')}` : ''}</li>
+              ))}
+              {(activity.cascade?.downstream ?? []).map((id) => activities.find((a) => a.id === id)).filter(Boolean).map((a) => (
+                <li key={a!.id}>{a!.name} of this part</li>
+              ))}
+            </ul>
+          </div>
+        </Modal>
+      )}
       {/* Deviation popup */}
+      {mrdAlert && (
+        <Modal
+          open
+          onClose={() => setMrdAlert(null)}
+          title="Date beyond MRD"
+          size="sm"
+          footer={
+            <>
+              <Button variant="secondary" size="sm" onClick={() => { handleFieldChange(mrdAlert.key, mrdAlert.prev); setMrdAlert(null) }}>Change date</Button>
+              <Button variant="primary" size="sm" onClick={() => setMrdAlert(null)}>Keep date</Button>
+            </>
+          }
+        >
+          <p className="text-sm text-[var(--color-text)]" data-testid="mrd-alert">
+            {showDate(mrdAlert.date)} is {mrdAlert.days} day{mrdAlert.days === 1 ? '' : 's'} after the MRD ({showDate(milestoneMrd ?? '')}). A date beyond MRD needs an MSIL deviation.
+          </p>
+        </Modal>
+      )}
       {showDeviation && (
         <DeviationPopup
           partNo={partNo}
@@ -1461,15 +1667,15 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
           title={activity.deviation?.title}
           message={activity.deviation?.message}
           fetchStatus={activity.deviation?.fetchStatus !== false}
-          askRaised={!!activity.deviation?.raisedField}
+          raisedAnswers={activity.deviation?.raisedField ? devAnswers : undefined}
           initialRaised={activity.deviation?.raisedField ? String(localValues[activity.deviation.raisedField] ?? '') : ''}
-          statusOptions={activity.deviation?.manualStatus && activity.deviation.statusField ? activity.fields.find((f) => f.key === activity.deviation!.statusField)?.options : undefined}
+          statusOptions={activity.deviation?.manualStatus && activity.deviation.statusField ? activity.fields.find((f) => f.key === activity.deviation!.statusField)?.options ?? activity.deviation.statusOptions ?? ['Approved', 'Pending', 'Rejected'] : undefined}
           initialStatus={activity.deviation?.statusField ? String(localValues[activity.deviation.statusField] ?? '') : ''}
           onEdocSave={(edocNo, deviationStatus, raised) => {
             if (activity.deviation) {
               const dev = activity.deviation
               if (dev.raisedField && raised) handleFieldChange(dev.raisedField, raised)
-              if (raised !== 'N') {
+              if (!dev.raisedField || raised === devAnswers?.yes) {
                 handleFieldChange(dev.edocField, edocNo)
                 // The approval status is stored when the E-Doc lookup is on or it is picked by hand.
                 const statusKey = dev.fetchStatus !== false || dev.manualStatus ? dev.statusField : undefined
@@ -1482,6 +1688,7 @@ export function PartDetailDrawer({ activity, row, partNo, onClose }: PartDetailD
         />
       )}
     </>
+    </OutsideViewContext.Provider>
   )
 }
 
@@ -1494,7 +1701,7 @@ interface FormTabProps {
   entry: ActivityEntry | undefined
   localValues: Record<string, any>
   visibleFields: FieldDefinition[]
-  conditionalState: Record<string, { visible: boolean; mandatory: boolean; readOnly?: boolean }>
+  conditionalState: Record<string, { visible: boolean; mandatory: boolean; readOnly?: boolean; reopened?: boolean; lockNote?: string }>
   fetchState: Record<string, FetchEntry>
   fieldErrors: Record<string, string>
   currentPersona: string
@@ -1506,8 +1713,12 @@ interface FormTabProps {
   extra: RuleExtra
   inGroupKeys: Set<string>
   saveValues: (values: Record<string, any>) => boolean | void
+  /** RowReview.sendEachRow: send one finished row of this table to its reviewer now. */
+  sendRows?: (fieldKey: string, rowIndex: number) => void
   /** Sum-check messages per table, shown as one line under it. */
   tableIssues?: Record<string, string[]>
+  /** The values with calculations applied (for cells the system fills on a new row, e.g. the current round). */
+  calcValues?: Record<string, any>
 }
 
 function FormTab({
@@ -1529,11 +1740,188 @@ function FormTab({
   extra,
   inGroupKeys,
   saveValues,
+  sendRows,
   tableIssues = {},
+  calcValues,
 }: FormTabProps) {
   const entryState = entry?.validationState ?? 'Draft'
+  // Round cards: which rounds show the "Vendor | own values" comparison (per card, off by default).
+  const [compareOn, setCompareOn] = useState<Record<string, boolean>>({})
   // Row rules of table columns (show / mandatory per row) read the row, the entry, the MRD and the activity settings.
   const rowRule = useMemo(() => rowRuleFor(activity, localValues, extra), [activity, localValues, extra])
+  // A table shown inside another table's groups (row n under group n, e.g. re-inspection n under round n).
+  const nestedIn = (f: FieldDefinition) => (f.showUnderGroupsOf && visibleFields.some((h) => h.key === f.showUnderGroupsOf) ? f.showUnderGroupsOf : undefined)
+  /** Disabled state of a table's editor: row-review tables gate per cell; others follow the field's edit rights. */
+  const tableDisabled = (field: FieldDefinition) => {
+    const fieldState = conditionalState[field.key]
+    const isEditable = canEditField(field, currentPersona, entry, fieldState, inGroupKeys.has(field.key))
+    const tableOwnsAColumn = (field.columns ?? []).some((c) => (c.enteredBy ?? field.enteredBy) === currentPersona)
+    // A role that owns a column of its own (e.g. the PIC's verification column) may fill that column. The Vendor fills
+    // its own columns only in its window (draft / sent back, a re-opened field, an open loop).
+    return field.rowReview ? !tableOwnsAColumn && !(field.columns ?? []).some((c) => c.ownerFrom) : !(isEditable || (!fieldState?.readOnly && (field.columns ?? []).some((c) => c.enteredBy === currentPersona) &&
+      (currentPersona !== 'Vendor' || field.alwaysEditable || fieldState?.reopened || inGroupKeys.has(field.key) || entryState === 'Draft' || entryState === 'Sent back' || !entryState)))
+  }
+  /**
+   * A grouped table with tables shown inside its groups (FieldDefinition.groupRowsBy + showUnderGroupsOf): one card per
+   * group, e.g. "Round 2": that round's inspection row first, then its points. Earlier cards are closed; "+ Add" is in
+   * the last card only when a new row would belong to it.
+   */
+  const roundCards = (host: FieldDefinition) => {
+    const kids = visibleFields.filter((f) => nestedIn(f) === host.key)
+    const gcol = host.groupRowsBy
+    const rowsOf = (f: FieldDefinition): Record<string, any>[] => (Array.isArray(localValues[f.key]) ? localValues[f.key] : [])
+    if (!gcol) return rowRoundCards(host, kids, rowsOf)
+    const hostRows = rowsOf(host)
+    const groups = hostRows.map((r) => Number(r?.[gcol])).filter((n) => Number.isFinite(n) && n > 0)
+    const kidGroups = kids.map((k) => (rowsOf(k).length ? rowsOf(k).length + (k.groupOffset ?? 0) : 0))
+    const last = Math.max(1, ...groups, ...kidGroups)
+    const stamp = String(newRowFor(host, currentPersona, calcValues ?? localValues)[gcol] ?? '')
+    const groupLabel = (host.columns ?? []).find((c) => c.key === gcol)?.label ?? ''
+    const pointsLabel = host.rowNoun ? `${host.rowNoun}s` : host.label
+    return (
+      <div className="space-y-3">
+        {Array.from({ length: last }, (_, i) => i + 1).map((g) => {
+          const inside = kids
+            .map((k) => ({ k, n: g - 1 - (k.groupOffset ?? 0) }))
+            .filter(({ k, n }) => n >= 0 && rowsOf(k).length > n)
+          const hasPoints = hostRows.some((r) => String(r?.[gcol] ?? '') === String(g))
+          const canAddHere = g === last && stamp === String(g)
+          // An earlier round is done: its rows are a record (read-only). An approved form closes the last one too.
+          const closed = g < last || entryState === 'Approved'
+          // The table at the top of the card names it: its round titles ("{n}" = its row number), else its label (+ number).
+          const top = inside[0]
+          const title = !top ? '' : top.k.groupTitles ? (top.n === 0 ? top.k.groupTitles.first : top.k.groupTitles.next).replace('{n}', String(top.n + 1)) : `${top.k.label}${(top.k.groupOffset ?? 0) > 0 ? ` ${top.n + 1}` : ''}`
+          return (
+            <section key={g} className={`rounded-xl border ${closed ? 'border-[var(--color-border)] bg-[var(--color-surface)]/40' : 'border-[var(--color-accent)]/40 bg-white'} p-3`} data-testid={`round-${g}`}>
+              <header className="mb-2 flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-[var(--color-text)]">{groupLabel} {g}{title ? ` · ${title}` : ''}</h3>
+                <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${closed ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}`}>{closed ? 'Closed' : 'Open'}</span>
+                <RoundStatusCounts field={host} rows={hostRows.filter((r) => String(r?.[gcol] ?? '') === String(g))} />
+              </header>
+              <div className="space-y-3">
+                {inside.map(({ k, n }) => (
+                  <div key={k.key} data-testid={`nested-${k.key}-${n + 1}`}>
+                    {getFieldRenderer('table').editor({
+                      // A title that repeats on every round ("OT check") would give round n the same field names as round 1.
+                      field: { ...k, label: title && k === inside[0].k && !(k.groupTitles && !k.groupTitles.next.includes('{n}') && (k.groupOffset ?? 0) > 0) ? title : k.label },
+                      hideLabel: k === inside[0].k,
+                      value: localValues[k.key],
+                      onChange: (v) => onFieldChange(k.key, v),
+                      disabled: tableDisabled(k) || g < last,
+                      currentPersona,
+                      entryState,
+                      allValues: localValues,
+                      rowRule,
+                      onlyRow: n,
+                    })}
+                    {/* What still blocks the save is shown in the card of the row it is about (the latest one). */}
+                    {fieldErrors[k.key] && n === rowsOf(k).length - 1 && <p className="mt-0.5 text-xs text-destructive">{fieldErrors[k.key]}</p>}
+                  </div>
+                ))}
+                {(hasPoints || canAddHere) && getFieldRenderer('table').editor({
+                  field: { ...host, label: pointsLabel },
+                  value: localValues[host.key],
+                  onChange: (v) => onFieldChange(host.key, v),
+                  disabled: tableDisabled(host),
+                  currentPersona,
+                  entryState,
+                  allValues: localValues,
+                  rowRule,
+                  newRow: () => newRowFor(host, currentPersona, calcValues ?? localValues),
+                  onSendRow: sendRow(host),
+                  onlyGroup: String(g),
+                  hideAdd: !canAddHere,
+                })}
+              </div>
+            </section>
+          )
+        })}
+      </div>
+    )
+  }
+  /**
+   * Rounds that are the rows of the host table (no groupRowsBy), e.g. PPVT: round n = the host's row n, then row n of each
+   * table shown inside it. A table with `compareWith` the host lets its role switch on "Vendor | own values": the host's
+   * row is then shown as a comparison, and hidden while the switch is off (the role first sees only its own values).
+   */
+  const rowRoundCards = (host: FieldDefinition, kids: FieldDefinition[], rowsOf: (f: FieldDefinition) => Record<string, any>[]) => {
+    const has = (f: FieldDefinition, n: number) => rowsOf(f).length > n || (n === 0 && f.maxRows === 1)
+    const last = Math.max(1, rowsOf(host).length, ...kids.map((k) => (rowsOf(k).length ? rowsOf(k).length + (k.groupOffset ?? 0) : 0)))
+    const titleOf = (g: number) => (host.groupTitles ? (g === 1 ? host.groupTitles.first : host.groupTitles.next.replace('{n}', String(g - 1))) : `${host.label} ${g}`)
+    const shown = (v: unknown) => (v === undefined || v === null || v === '' ? '—' : /^\d{4}-\d{2}-\d{2}$/.test(String(v)) ? showDate(String(v)) : String(v))
+    // An earlier row of a table that keeps only its latest row open (lockEarlierRows) is history in its card: read-only.
+    const editor = (f: FieldDefinition, n: number, label: string, hideLabel: boolean) =>
+      getFieldRenderer('table').editor({ field: { ...f, label }, hideLabel, value: localValues[f.key], onChange: (v) => onFieldChange(f.key, v), disabled: tableDisabled(f) || (!!f.lockEarlierRows && n < rowsOf(f).length - 1), currentPersona, entryState, allValues: localValues, rowRule, onlyRow: n })
+    return (
+      <div className="space-y-3">
+        {Array.from({ length: last }, (_, i) => i + 1).map((g) => {
+          const n = g - 1
+          const closed = g < last || entryState === 'Approved'
+          const inside = kids.map((k) => ({ k, m: g - 1 - (k.groupOffset ?? 0) })).filter(({ k, m }) => m >= 0 && has(k, m))
+          const cmp = inside.find(({ k }) => k.compareWith === host.key)
+          const on = !!compareOn[`${host.key}-${g}`]
+          const hostRow: Record<string, any> = rowsOf(host)[n] ?? {}
+          const kidRow: Record<string, any> = cmp ? rowsOf(cmp.k)[cmp.m] ?? {} : {}
+          const filledIn = (v: unknown) => v !== undefined && v !== null && v !== ''
+          const pairs = cmp ? (host.columns ?? []).filter((c) => !c.hiddenFromVendor && (filledIn(hostRow[c.key]) || filledIn(kidRow[c.key]))) : []
+          return (
+            <section key={g} className={`rounded-xl border ${closed ? 'border-[var(--color-border)] bg-[var(--color-surface)]/40' : 'border-[var(--color-accent)]/40 bg-white'} p-3`} data-testid={`round-${g}`}>
+              <header className="mb-2 flex flex-wrap items-center gap-2">
+                <h3 className="text-sm font-semibold text-[var(--color-text)]">Round {g} · {titleOf(g)}</h3>
+                <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${closed ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-700'}`}>{closed ? 'Closed' : 'Open'}</span>
+                {cmp && (
+                  <label className="ml-auto flex cursor-pointer items-center gap-1.5 text-xs text-[var(--color-muted)]">
+                    <input type="checkbox" role="switch" checked={on} onChange={(e) => setCompareOn((s) => ({ ...s, [`${host.key}-${g}`]: e.target.checked }))} aria-label={`Show the ${String(host.enteredBy ?? 'Vendor')}'s values, round ${g}`} />
+                    Show {String(host.enteredBy ?? 'Vendor').toLowerCase()}'s values
+                  </label>
+                )}
+              </header>
+              <div className="space-y-3">
+                {cmp && on && (
+                  <div className="overflow-x-auto rounded border border-[var(--color-border)]" data-testid={`compare-${g}`}>
+                    <table className="w-full text-xs">
+                      <thead><tr className="bg-[var(--color-surface)] text-[var(--color-muted)]"><th className="px-2 py-1 text-left font-medium"></th><th className="px-2 py-1 text-left font-medium">{host.enteredBy}</th><th className="px-2 py-1 text-left font-medium">{cmp.k.enteredBy}</th><th className="px-2 py-1 text-left font-medium">Match</th></tr></thead>
+                      <tbody>
+                        {pairs.map((c) => {
+                          const inKid = (cmp.k.columns ?? []).some((x) => x.key === c.key)
+                          const a = hostRow[c.key], b = kidRow[c.key]
+                          const both = inKid && filledIn(a) && filledIn(b)
+                          return (
+                            <tr key={c.key} className="border-t border-[var(--color-border)]">
+                              <td className="px-2 py-1 text-[var(--color-muted)]">{c.label}</td>
+                              <td className="px-2 py-1">{shown(a)}</td>
+                              <td className="px-2 py-1">{inKid ? shown(b) : '—'}</td>
+                              <td className={`px-2 py-1 font-semibold ${both ? (String(a) === String(b) ? 'text-emerald-700' : 'text-rose-700') : 'text-[var(--color-muted)]'}`}>{both ? (String(a) === String(b) ? '✓' : '✕') : ''}</td>
+                            </tr>
+                          )
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+                {has(host, n) && !cmp && <div data-testid={`nested-${host.key}-${g}`}>{editor(host, n, titleOf(g), true)}</div>}
+                {inside.map(({ k, m }) => (
+                  <div key={k.key} data-testid={`nested-${k.key}-${m + 1}`}>
+                    {editor(k, m, k.label, false)}
+                    {fieldErrors[k.key] && m === rowsOf(k).length - 1 && <p className="mt-0.5 text-xs text-destructive">{fieldErrors[k.key]}</p>}
+                  </div>
+                ))}
+                {fieldErrors[host.key] && n === rowsOf(host).length - 1 && <p className="mt-0.5 text-xs text-destructive">{fieldErrors[host.key]}</p>}
+              </div>
+            </section>
+          )
+        })}
+      </div>
+    )
+  }
+  /** Where a set of round cards is drawn: at the first of its fields on the form (the host or a table shown inside it). */
+  const roundHost = (f: FieldDefinition) => {
+    // A host: a table with tables shown inside it, or one whose rows are rounds (round titles), even before any is inside.
+    const host = nestedIn(f) ? visibleFields.find((h) => h.key === f.showUnderGroupsOf) : visibleFields.some((k) => nestedIn(k) === f.key) || (f.type === 'table' && f.groupTitles) ? f : undefined
+    if (!host) return undefined
+    const first = visibleFields.find((x) => x.key === host.key || nestedIn(x) === host.key)
+    return { host, here: first?.key === f.key }
+  }
   // Rows counted from another table (DerivedRows from 'count'): "+ Add point" raises that group's count by one, and the
   // total of any "A + B + … = Total" check on that table by one too, so the counts stay consistent.
   const addToGroup = (field: FieldDefinition) => {
@@ -1548,6 +1936,35 @@ function FormTab({
         .map((r) => r.right[0])
       const bump = (x: unknown) => (Number(x) || 0) + 1
       onFieldChange(d.fieldKey, src.map((r, j) => (j === i ? { ...r, [d.countColumn]: bump(r[d.countColumn]), ...Object.fromEntries(totals.map((t) => [t, bump(r[t])])) } : r)))
+    }
+  }
+  // derivedRows.rowsDeletable: the filler deletes one generated row. Its group's count goes down by one (the source
+  // row's totals then need the filler to move that item, e.g. to Agree / Not applicable); the deleted row is kept, with
+  // who and when, in `<field>__deleted`, and the rows after it in the group are renumbered.
+  /** RowReview.sendEachRow: the filler sends one finished row to its reviewer now (the form's other edits are saved with it). */
+  const sendRow = (field: FieldDefinition) => (field.rowReview?.sendEachRow && sendRows ? (rowIndex: number) => sendRows(field.key, rowIndex) : undefined)
+  const deleteRow = (field: FieldDefinition) => {
+    const d = field.derivedRows
+    if (!d || d.from !== 'count' || !d.rowsDeletable || !d.labelColumn) return undefined
+    return (rowIndex: number) => {
+      const rows: Record<string, any>[] = Array.isArray(localValues[field.key]) ? localValues[field.key] : []
+      const row = rows[rowIndex]
+      if (!row) return
+      const group = String(row[d.targetLabelColumn] ?? '').trim()
+      const src: Record<string, any>[] = Array.isArray(localValues[d.fieldKey]) ? localValues[d.fieldKey] : []
+      const si = src.findIndex((r) => String(r?.[d.labelColumn] ?? '').trim() === group)
+      if (si < 0) return
+      let n = 0
+      const rest = rows.filter((_, i) => i !== rowIndex).map((r) => (String(r[d.targetLabelColumn] ?? '').trim() === group ? { ...r, _sl: `${si + 1}.${++n}` } : r))
+      const left = Math.max(0, (Number(src[si]?.[d.countColumn]) || 0) - 1)
+      const deletedKey = `${field.key}__deleted`
+      const log = Array.isArray(localValues[deletedKey]) ? localValues[deletedKey] : []
+      const kept = Object.fromEntries(Object.entries(row).filter(([k]) => !k.startsWith('_') || k === '_sl' || k === '_log'))
+      onFieldChange(deletedKey, [...log, { ...kept, _deletedAt: new Date().toISOString(), _deletedBy: currentPersona }])
+      onFieldChange(d.fieldKey, src.map((r, j) => (j === si ? { ...r, [d.countColumn]: left } : r)))
+      onFieldChange(field.key, rest)
+      const countLabel = activity.fields.find((f) => f.key === d.fieldKey)?.columns?.find((c) => c.key === d.countColumn)?.label ?? d.countColumn
+      return `${row._sl ?? ''} deleted. ${countLabel} for ${group} is now ${left}: add 1 to another column of ${group} (e.g. Agree or Not applicable) so its total matches again. The deletion is recorded in History when you save.`
     }
   }
   // Overrides that would remove the deviation requirement need a remark (or are refused, per the field's setting).
@@ -1575,6 +1992,18 @@ function FormTab({
       </div>
 
       {visibleFields.map((field, fieldIdx) => {
+        // Round cards: drawn once, where the first of their tables sits on the form.
+        const rounds = roundHost(field)
+        if (rounds) {
+          if (!rounds.here) return null
+          return (
+            <div key={`rounds-${rounds.host.key}`}>
+              {roundCards(rounds.host)}
+              {fieldErrors[rounds.host.key] && <p className="text-xs text-destructive mt-0.5">{fieldErrors[rounds.host.key]}</p>}
+              {(tableIssues[rounds.host.key] ?? []).length > 0 && <p role="alert" className="mt-0.5 text-xs font-medium text-rose-600">{tableIssues[rounds.host.key].join(' · ')}</p>}
+            </div>
+          )
+        }
         const fieldState = conditionalState[field.key]
         const isMandatory = fieldState?.mandatory ?? field.mandatory
         const isEditable = canEditField(field, currentPersona, entry, fieldState, inGroupKeys.has(field.key))
@@ -1653,12 +2082,16 @@ function FormTab({
                     // Row-review tables gate per column and row; any other table follows the field's own edit rights
                     // (owner / also-editable-by, the vendor's draft window, review-loop locks).
                     // (A role that owns a column of its own, e.g. the PIC's verification column, may fill that column.)
-                    disabled: field.rowReview ? !tableOwnsAColumn : !(isEditable || (!fieldState?.readOnly && (field.columns ?? []).some((c) => c.enteredBy === currentPersona))),
+                    // The Vendor fills its own columns only in its window (draft / sent back, a re-opened field, an open loop).
+                    disabled: isTable ? tableDisabled(field) : !tableOwnsAColumn,
                     currentPersona,
                     entryState,
                     allValues: localValues,
                     rowRule,
                     onAddToGroup: addToGroup(field),
+                    onDeleteRow: deleteRow(field),
+                    onSendRow: sendRow(field),
+                    newRow: () => newRowFor(field, currentPersona, calcValues ?? localValues),
                   })
                 : isEditable
                 ? renderer.editor({
@@ -1673,6 +2106,9 @@ function FormTab({
             </div>
 
             {error && <p className="text-xs text-destructive mt-0.5">{error}</p>}
+            {fieldState?.readOnly && fieldState.lockNote && field.enteredBy === currentPersona && (
+              <p className="mt-0.5 text-[11px] italic text-amber-700" data-testid={`lock-note-${field.key}`}>{fieldState.lockNote}</p>
+            )}
             {(tableIssues[field.key] ?? []).length > 0 && <p role="alert" className="mt-0.5 text-xs font-medium text-rose-600" data-testid={`table-issues-${field.key}`}>{tableIssues[field.key].join(' · ')}</p>}
 
             {history.length > 0 && (

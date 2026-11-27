@@ -40,6 +40,8 @@ export interface RuleCtx {
   params?: Record<string, number>
   /** GroupReview.id → status (idle | filling | inReview | accepted | rejected). */
   groupStatus?: Record<string, string>
+  /** The activity's fields, for the "latest date on the form" operand. */
+  fields?: FieldDefinition[]
 }
 /** Optional context a caller adds on top of the values. */
 export interface RuleExtra {
@@ -54,6 +56,8 @@ export interface RuleExtra {
   deviation?: DeviationTrigger
   /** The entry's saved values: "lock the form when …" is decided on these, so choosing "Closed" locks only once saved. */
   savedValues?: Record<string, any>
+  /** The activity's fields when the caller's definition does not carry them (for "latest date on the form"). */
+  fields?: FieldDefinition[]
 }
 export interface FieldState {
   visible: boolean
@@ -63,6 +67,8 @@ export interface FieldState {
   reopened?: boolean
   /** Roles the field is hidden from right now (FieldDefinition.hiddenFrom). */
   hiddenFor?: string[]
+  /** Why a read-only rule locks it (FieldRule.message), told to its filler. */
+  lockNote?: string
 }
 
 export const isBlank = (v: unknown): boolean => v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0)
@@ -77,7 +83,26 @@ export function shiftDate(d: string, days: number): string {
   return `${t.getUTCFullYear()}-${String(t.getUTCMonth() + 1).padStart(2, '0')}-${String(t.getUTCDate()).padStart(2, '0')}`
 }
 
-export function buildRuleCtx(def: Pick<ActivityDefinition, 'parameters'>, values: Record<string, any>, extra: RuleExtra = {}): RuleCtx {
+/**
+ * The dates a person entered on the form (fields and table cells; calculated or system-filled ones left out), each with
+ * where it is. Used for "a date beyond MRD" (the latest one) and for the alert when a date after the MRD is picked.
+ */
+export function enteredDates(fields: FieldDefinition[], values: Record<string, any>): { key: string; column?: string; row?: number; date: string; by?: string }[] {
+  const out: { key: string; column?: string; row?: number; date: string; by?: string }[] = []
+  for (const f of fields) {
+    if (f.type === 'date' && f.source !== 'calculated' && f.enteredBy !== 'System' && !f.calc && isDateStr(values[f.key])) out.push({ key: f.key, date: values[f.key], by: f.enteredBy })
+    if (f.type !== 'table' || !Array.isArray(values[f.key])) continue
+    const cols = (f.columns ?? []).filter((c) => c.type === 'date' && !c.calc && !c.autoFill && c.enteredBy !== 'System')
+    values[f.key].forEach((r: Record<string, any>, i: number) => {
+      for (const c of cols) if (isDateStr(r?.[c.key])) out.push({ key: f.key, column: c.key, row: i, date: r[c.key], by: c.enteredBy ?? f.enteredBy })
+    })
+  }
+  return out
+}
+export const latestEnteredDate = (fields: FieldDefinition[], values: Record<string, any>): string | undefined =>
+  enteredDates(fields, values).reduce<string | undefined>((m, d) => (!m || d.date > m ? d.date : m), undefined)
+
+export function buildRuleCtx(def: Pick<ActivityDefinition, 'parameters'> & { fields?: FieldDefinition[] }, values: Record<string, any>, extra: RuleExtra = {}): RuleCtx {
   const params: Record<string, number> = { ...(extra.params ?? {}) }
   for (const p of def.parameters ?? []) if (!(p.key in params)) params[p.key] = p.value
   return {
@@ -88,7 +113,8 @@ export function buildRuleCtx(def: Pick<ActivityDefinition, 'parameters'>, values
     plannedEnd: extra.plannedEnd,
     part: extra.part,
     params,
-    groupStatus: groupStatusMap(extra.groupReviews, extra.groupState)
+    groupStatus: groupStatusMap(extra.groupReviews, extra.groupState),
+    fields: def.fields ?? extra.fields
   }
 }
 
@@ -116,6 +142,8 @@ export function resolveOperand(o: Operand, ctx: RuleCtx, row?: Record<string, an
       return ctx.today
     case 'mrd':
       return ctx.mrd
+    case 'latestDate':
+      return ctx.fields ? latestEnteredDate(ctx.fields, ctx.values) : undefined
     case 'plannedStart':
       return ctx.plannedStart
     case 'plannedEnd':
@@ -230,6 +258,8 @@ export function describeOperand(o: Operand | undefined, labelOf: (key: string) =
       return 'today'
     case 'mrd':
       return 'the MRD'
+    case 'latestDate':
+      return 'the latest date on the form'
     case 'plannedStart':
       return 'the planned start'
     case 'plannedEnd':
@@ -301,7 +331,7 @@ export function evaluateFieldStates(
   values: Record<string, any>,
   extra: RuleExtra & { def?: Pick<ActivityDefinition, 'parameters'> & { lockWhen?: ConditionNode } } = {}
 ): Record<string, FieldState> {
-  const ctx = buildRuleCtx(extra.def ?? {}, values, extra)
+  const ctx = buildRuleCtx({ ...(extra.def ?? {}), fields }, values, extra)
   const out: Record<string, FieldState> = {}
   for (const f of fields) out[f.key] = { visible: true, mandatory: f.mandatory, readOnly: false }
   for (const f of fields) {
@@ -315,7 +345,7 @@ export function evaluateFieldStates(
       if (rule.action === 'hide') st.visible = false
       else if (rule.action === 'makeMandatory') st.mandatory = true
       else if (rule.action === 'makeOptional') st.mandatory = false
-      else if (rule.action === 'makeReadOnly') st.readOnly = true
+      else if (rule.action === 'makeReadOnly') { st.readOnly = true; if (rule.message) st.lockNote = rule.message }
       else if (rule.action === 'makeEditable') st.reopened = true
     }
     // Hidden from some roles (e.g. the Vendor's values from the PIC while the PIC enters their own).
@@ -346,8 +376,11 @@ export function evaluateFieldStates(
   if (extra.deviation) {
     const need = evalCondition(extra.deviation.when, ctx)
     const { edocField, statusField, raisedField, manualStatus } = extra.deviation
-    // With a "Deviation raised" field, the E-Doc number (and status) are needed only once it is answered Yes.
-    const raised = !raisedField || str(values[raisedField]) === 'Y'
+    // With a "Deviation raised" field, the E-Doc number (and status) are needed only once it is answered Yes. A No
+    // (deviation pending) still shows the E-Doc number so the PIC can enter it later.
+    const answers = raisedAnswers(extra.deviation)
+    const raised = !raisedField || str(values[raisedField]) === answers.yes
+    const pendingDev = !!raisedField && str(values[raisedField]) === answers.no
     // "Pop-up only": the answers are kept but not shown as form fields (the pop-up and the banner show them).
     const onForm = !extra.deviation.popupOnly
     if (raisedField && out[raisedField]) {
@@ -355,7 +388,7 @@ export function evaluateFieldStates(
       out[raisedField].mandatory = need
     }
     if (out[edocField]) {
-      out[edocField].visible = onForm && need && raised
+      out[edocField].visible = onForm && need && (raised || pendingDev)
       out[edocField].mandatory = need && raised
     }
     // The approval-status field shows when the E-Doc lookup is on or the status is picked by hand.
@@ -422,6 +455,17 @@ export function evalCalcValue(v: CalcValue, ctx: RuleCtx): any {
         return any ? total : undefined
       }
       if (v.fn === 'count') return v.sources.reduce((n, s) => n + rowsOf(s.table).filter(holds).length, 0)
+      if (v.fn === 'max') {
+        // The latest date (ISO text) or the largest number in the column over the matching rows.
+        let best: any
+        for (const s of v.sources) for (const r of rowsOf(s.table)) {
+          const x = r?.[s.column ?? '']
+          if (isBlank(x) || !holds(r)) continue
+          const n = typeof x === 'number' ? x : Number.isFinite(Number(x)) && !/^\d{4}-/.test(String(x)) ? Number(x) : String(x)
+          if (best === undefined || n > best) best = n
+        }
+        return best
+      }
       const counts = new Map<string, number>()
       for (const s of v.sources) for (const r of rowsOf(s.table)) {
         const x = r?.[s.column ?? '']
@@ -545,8 +589,10 @@ export function applyCalcFields(def: Pick<ActivityDefinition, 'fields' | 'parame
   if (def.fields.some((f) => f.columns?.some((c) => c.calc))) {
     for (const f of def.fields) {
       const cc = (f.columns ?? []).filter((c) => c.calc)
-      if (!cc.length || !Array.isArray(values[f.key])) continue
-      values[f.key] = (values[f.key] as Record<string, any>[]).map((row) => {
+      // A single-row table shows its row before anything is typed: its calculated cells (e.g. a fetched target date) too.
+      const single = f.maxRows === 1 && (!Array.isArray(values[f.key]) || values[f.key].length === 0)
+      if (!cc.length || (!Array.isArray(values[f.key]) && !single)) continue
+      const calcRows = (single ? [{}] : values[f.key] as Record<string, any>[]).map((row) => {
         const r = { ...row }
         for (const c of cc) {
           const v = runCalc(c.calc!, buildRuleCtx(def, { ...values, ...r }, extra))
@@ -555,6 +601,7 @@ export function applyCalcFields(def: Pick<ActivityDefinition, 'fields' | 'parame
         }
         return r
       })
+      if (!single || Object.keys(calcRows[0]).length > 0) values[f.key] = calcRows
     }
     calcPass(def, ordered, values, extra)
   }
@@ -765,6 +812,8 @@ export function fieldMissing(f: FieldDefinition, v: unknown, persona?: string): 
     }
     return null
   }
+  // Rows that come from another activity: say where they come from.
+  if (f.type === 'table' && f.derivedRows?.from === 'activity' && isBlank(v)) return `${f.label}: no rows yet — they come from the earlier activity`
   return isBlank(v) ? `${f.label} is required` : null
 }
 
@@ -865,6 +914,71 @@ export function rowsToStart(def: Pick<ActivityDefinition, 'fields' | 'groupRevie
   return def.fields.filter((f) => f.type === 'table' && f.nextRow && evalCondition(f.nextRow.when, ctx))
 }
 
+/**
+ * nextRow.carry: starting row n of `host` closes round n of `carry.table` — its still-open items (row condition `when`)
+ * are copied into round n + 1 (the `keep` columns, plus `fromColumn` = the round it came from), tagged so a withdrawal of the
+ * host row (keepWhile) takes them back while untouched.
+ */
+export function carryRows(def: Pick<ActivityDefinition, 'fields' | 'parameters'>, host: FieldDefinition, values: Record<string, any>, extra: RuleExtra): Record<string, any> {
+  const c = host.nextRow?.carry
+  if (!c) return values
+  const n = Array.isArray(values[host.key]) ? values[host.key].length : 0
+  const items: Record<string, any>[] = Array.isArray(values[c.table]) ? values[c.table] : []
+  const rule = rowRuleFor(def, values, extra)
+  const tag = `${host.key}:${n}`
+  if (items.some((r) => r._carry === tag)) return values
+  const open = items.filter((r) => Number(r[c.roundColumn]) === n && (!c.when || rule(c.when, r)))
+  const firstOf = (r: Record<string, any>, keys: string[]) => keys.map((k) => r[k]).find((v) => !isBlank(v))
+  const copies = open.map((r) => ({
+    ...Object.fromEntries(c.keep.map((k) => [k, r[k]])),
+    ...Object.fromEntries((c.copy ?? []).map((m) => [m.to, firstOf(r, m.from)]).filter(([, v]) => v !== undefined)),
+    [c.roundColumn]: n + 1,
+    ...(c.fromColumn ? { [c.fromColumn]: n } : {}),
+    _carry: tag,
+    _kept: c.keep
+  }))
+  return copies.length ? { ...values, [c.table]: [...items, ...copies] } : values
+}
+
+/** nextRow.carry, undone: the carried copies of host row n that nobody has filled in go when that row is withdrawn. */
+export function uncarryRows(host: FieldDefinition, values: Record<string, any>, n: number, table?: FieldDefinition): Record<string, any> {
+  const c = host.nextRow?.carry
+  if (!c) return values
+  const items: Record<string, any>[] = Array.isArray(values[c.table]) ? values[c.table] : []
+  const userCols = (table?.columns ?? []).filter((col) => col.enteredBy !== 'System' && !col.calc && !col.autoFill && !c.keep.includes(col.key) && col.key !== c.fromColumn)
+  const keepRow = (r: Record<string, any>) => r._carry !== `${host.key}:${n}` || userCols.some((col) => !isBlank(r[col.key]))
+  return { ...values, [c.table]: items.filter(keepRow) }
+}
+
+/**
+ * nextRow.keepWhile: tables whose last row was started by the system, is still untouched (only system cells) and whose
+ * keep condition no longer holds — that row is withdrawn (e.g. the re-inspection after the PIC sent a point back).
+ */
+export function rowsToWithdraw(def: Pick<ActivityDefinition, 'fields' | 'groupReviews' | 'parameters'>, values: Record<string, any>, extra: RuleExtra): FieldDefinition[] {
+  const ctx = buildRuleCtx(def, values, extra)
+  return def.fields.filter((f) => {
+    if (f.type !== 'table' || !f.nextRow?.keepWhile) return false
+    const rows: Record<string, any>[] = Array.isArray(values[f.key]) ? values[f.key] : []
+    const last = rows[rows.length - 1]
+    if (!last) return false
+    const userCols = (f.columns ?? []).filter((c) => c.enteredBy !== 'System' && !c.calc && !c.autoFill)
+    const untouched = userCols.every((c) => isBlank(last[c.key]))
+    return untouched && !evalCondition(f.nextRow.keepWhile, ctx)
+  })
+}
+
+/** ActivityDefinition.approveWhen: Approve is offered (and allowed) only while it holds on the form's calculated values. */
+export function approveAllowed(def: ActivityDefinition, values: Record<string, any>, extra: RuleExtra = {}): boolean {
+  if (!def.approveWhen) return true
+  const v = evaluateAll(def, values ?? {}, extra).values
+  return evalCondition(def.approveWhen, buildRuleCtx(def, v, extra))
+}
+
+/** The activity's "send back to the vendor when …" holds on these values (ActivityDefinition.sendBackWhen). */
+export function sendBackDue(def: Pick<ActivityDefinition, 'fields' | 'groupReviews' | 'parameters' | 'sendBackWhen'>, values: Record<string, any>, extra: RuleExtra): boolean {
+  return !!def.sendBackWhen && evalCondition(def.sendBackWhen.when, buildRuleCtx(def, values, extra))
+}
+
 // ── C8: deviation trigger ───────────────────────────────────────────────────────────────────────────────────────
 
 /** What the deviation still needs (raised answer, E-Doc number, status), or null. Used where the answers are not form fields (pop-up only). */
@@ -872,13 +986,49 @@ export function deviationMissing(def: Pick<ActivityDefinition, 'deviation' | 'pa
   const d = def.deviation
   if (!d || !deviationRequired(def, values, extra)) return null
   if (d.raisedField && isBlank(values[d.raisedField])) return 'Answer “Deviation raised” in the deviation pop-up first.'
-  if (d.raisedField && str(values[d.raisedField]) !== 'Y') return null
+  const answers = raisedAnswers(d)
+  if (d.raisedField && str(values[d.raisedField]) === answers.no) return 'Deviation pending: enter the E-Doc number and set “Deviation raised” to Yes before closing.'
+  if (d.raisedField && str(values[d.raisedField]) !== answers.yes) return null
   if (isBlank(values[d.edocField])) return 'Enter the E-Doc number in the deviation pop-up first.'
   if (d.manualStatus && d.statusField && isBlank(values[d.statusField])) return 'Choose the E-Doc approval status in the deviation pop-up first.'
   return null
 }
 
-export function deviationRequired(def: Pick<ActivityDefinition, 'deviation' | 'parameters'>, values: Record<string, any>, extra: RuleExtra = {}): boolean {
+/** The deviation's Yes / No / Not applicable answers (config, else the defaults). */
+export const raisedAnswers = (d: Pick<DeviationTrigger, 'raisedValues'>): { yes: string; no: string; notApplicable: string } => ({
+  yes: d.raisedValues?.yes || 'Yes',
+  no: d.raisedValues?.no || 'No',
+  notApplicable: d.raisedValues?.notApplicable || 'Not applicable'
+})
+
+/**
+ * Where a required deviation stands: to be raised (no answer, or No, or Yes without an E-Doc number), its approval
+ * pending, approved / rejected (the first / last of the approval status choices), or not applicable. Undefined when
+ * no deviation is required.
+ */
+export type DeviationStage = 'toRaise' | 'approvalPending' | 'approved' | 'rejected' | 'notApplicable'
+export function deviationStage(def: Pick<ActivityDefinition, 'deviation' | 'parameters'> & { fields?: FieldDefinition[] }, values: Record<string, any>, extra: RuleExtra = {}): DeviationStage | undefined {
+  const d = def.deviation
+  if (!d || !deviationRequired(def, values, extra)) return undefined
+  const a = raisedAnswers(d)
+  const raised = d.raisedField ? str(values[d.raisedField]) : values[d.edocField] ? a.yes : ''
+  if (raised === a.notApplicable) return 'notApplicable'
+  if (raised !== a.yes || isBlank(values[d.edocField])) return 'toRaise'
+  const options = (d.statusField ? def.fields?.find((f) => f.key === d.statusField)?.options : undefined) ?? d.statusOptions ?? ['Approved', 'Pending', 'Rejected']
+  const st = d.statusField ? str(values[d.statusField]) : ''
+  if (st && st === options[0]) return 'approved'
+  if (st && options.length > 2 && st === options[options.length - 1]) return 'rejected'
+  return 'approvalPending'
+}
+
+/** A date is beyond MRD, the PIC answered "Deviation raised" = No: the deviation is pending (the activity stays open). */
+export function deviationPending(def: Pick<ActivityDefinition, 'deviation' | 'parameters' | 'fields'>, values: Record<string, any>, extra: RuleExtra = {}): boolean {
+  const d = def.deviation
+  if (!d?.raisedField || str(values[d.raisedField]) !== raisedAnswers(d).no) return false
+  return deviationRequired(def, values, extra)
+}
+
+export function deviationRequired(def: Pick<ActivityDefinition, 'deviation' | 'parameters'> & { fields?: FieldDefinition[] }, values: Record<string, any>, extra: RuleExtra = {}): boolean {
   if (!def.deviation) return false
   return evalCondition(def.deviation.when, buildRuleCtx(def, values, extra))
 }
@@ -930,6 +1080,16 @@ export function loopsSentWithForm(def: Pick<ActivityDefinition, 'groupReviews' |
   if (!persona) return []
   return openReviewLoops(def, values, extra)
     .filter((o) => !o.group.separateSubmit && (o.group.fillerRole === persona || persona === 'Admin') && ['idle', 'filling', 'rejected'].includes(o.status))
+    .map((o) => o.group)
+}
+/**
+ * Loops waiting for the filler that this role reviews (e.g. the PIC raised NG points: the vendor owes the timeline and
+ * action plan). The reviewer hands them over with "Send to <filler>" rather than being held up.
+ */
+export function loopsAwaitingFiller(def: Pick<ActivityDefinition, 'groupReviews' | 'parameters'>, values: Record<string, any>, extra: RuleExtra = {}, persona?: string): GroupReview[] {
+  if (!persona) return []
+  return openReviewLoops(def, values, extra)
+    .filter((o) => o.group.reviewerRole === persona && o.group.fillerRole !== persona && ['idle', 'filling', 'rejected'].includes(o.status))
     .map((o) => o.group)
 }
 const LOOP_WORDS: Record<string, string> = { idle: 'not submitted yet', filling: 'not submitted yet', inReview: 'waiting for the reviewer', rejected: 'rejected, to be redone' }
@@ -1074,3 +1234,40 @@ export function overrideAllowed(f: FieldDefinition, values: Record<string, any>,
   return overrideOpenFor(f, values[`${f.key}__system`], buildRuleCtx(extra.def ?? {}, values, extra))
 }
 
+
+
+// ── Cascading delay (ActivityDefinition.cascade) ─────────────────────────────────────────────────────────────────
+export interface CascadeRisk {
+  /** Days the latest delayed actual is behind its plan (the push on everything after it). */
+  days: number
+  /** The step whose actual is late. */
+  from: string
+  /** Later steps not done yet, with their plan and the date they now point to. */
+  impacted: { label: string; planned?: string; expected?: string }[]
+}
+const dayMs = 86400000
+const isoDay = (v: unknown) => (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v) ? v.slice(0, 10) : undefined)
+const addDays = (iso: string, n: number) => new Date(Date.parse(`${iso}T00:00:00Z`) + n * dayMs).toISOString().slice(0, 10)
+/** The cascading delay of an activity's steps (undefined when no actual is late or nothing is left to push). */
+export function cascadeRisk(def: Pick<ActivityDefinition, 'cascade'>, values: Record<string, any>): CascadeRisk | undefined {
+  const steps = def.cascade?.steps ?? []
+  let days = 0
+  let from = ''
+  let last = -1
+  steps.forEach((s, i) => {
+    const p = isoDay(values[s.planned])
+    const a = isoDay(values[s.actual])
+    if (p && a) {
+      const late = Math.round((Date.parse(a) - Date.parse(p)) / dayMs)
+      days = Math.max(0, late)
+      from = late > 0 ? s.label : ''
+      last = i
+    }
+  })
+  if (days <= 0) return undefined
+  const impacted = steps.slice(last + 1).filter((s) => !isoDay(values[s.actual])).map((s) => {
+    const p = isoDay(values[s.planned])
+    return { label: s.label, planned: p, expected: p ? addDays(p, days) : undefined }
+  })
+  return impacted.length || def.cascade?.downstream?.length ? { days, from, impacted } : undefined
+}

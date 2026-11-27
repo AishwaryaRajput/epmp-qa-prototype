@@ -14,7 +14,6 @@ import type {
   FieldDefinition,
   HistoryLog,
   ModelRecord,
-  NgRound,
   PartAck,
   PartRecord,
   PartRelease,
@@ -28,8 +27,6 @@ import { sapTier2Rows } from './index'
 import { sampleIntakeAttrs } from './partIntakeFields'
 import { seedReviewRows } from '../engine/rowReview'
 import { APP_TODAY } from '../domain/today'
-
-type ActivityRows = Extract<NonNullable<FieldDefinition['derivedRows']>, { from: 'activity' }>
 import { DEMO_ENTRY_PRESETS, DEMO_MILESTONE_MRDS, DEMO_MODEL_MRDS } from './demoPresets'
 
 const NOW = '2026-10-15T09:00:00Z'
@@ -58,8 +55,11 @@ const DEMO_PARTS: DemoPartSeed[] = [
   { partNo: '39100-M74F00', partName: 'Door Weatherstrip', model: 'Grand Vitara', vendorName: 'Sanden Vikas', vendorCode: 'V1005', department: 'Body', pic: 'Rahul Verma', type: 'NewPart', release: 'none' }
 ]
 
-/** A plausible value for one field. `n` varies the pick between parts/fields so the lists look mixed. */
-function sampleValue(field: FieldDefinition, n: number, mrd: string, partNo: string): any {
+/**
+ * A plausible value for one field. `n` varies the pick between parts/fields so the lists look mixed. Dates fall in the
+ * two weeks before `planEnd`, the activity's planned end, which the time plan puts before the MRD (the deciding date).
+ */
+function sampleValue(field: FieldDefinition, n: number, planEnd: string, partNo: string): any {
   const opts = field.options ?? []
   switch (field.type) {
     case 'yesNo':
@@ -73,7 +73,7 @@ function sampleValue(field: FieldDefinition, n: number, mrd: string, partNo: str
     case 'percent':
       return 80 + (n % 21)
     case 'date':
-      return addDays(mrd, -12 + (n % 15))
+      return addDays(planEnd, -(n % 15))
     case 'longText':
       return `Sample note for ${partNo}`
     case 'file':
@@ -91,7 +91,7 @@ function sampleValue(field: FieldDefinition, n: number, mrd: string, partNo: str
             const v =
               c.type === 'dropdown' ? (o.length ? o[k % o.length] : '')
               : c.type === 'number' ? 2 + (k % 8)
-              : c.type === 'date' ? addDays(mrd, -8 + (k % 10))
+              : c.type === 'date' ? addDays(planEnd, -(k % 10))
               : c.key === 'requirement' ? `Point requirement specification ${r + 1}`
               : c.key === 'reason' ? `Tooling / manufacturing process constraint ${r + 1}`
               : `${c.label} ${r + 1}`
@@ -230,6 +230,8 @@ export function buildDemoData(
         const scenario = def.id === 'pp-3' && part.partNo === '31100-M74LD1' ? 1 : (pi + ri) % 5 // 0 approved, 1 submitted, 2 sent back, 3 draft, 4 untouched
         if (scenario === 4) return
         const mrd = getMilestoneMrd(model, row.subType ? subTypeMrdKey(row.milestoneId, row.subType) : row.milestoneId) ?? '2026-10-24'
+        // Sample dates sit inside the activity's planned window (time plan), before the MRD.
+        const planEnd = addDays(mrd, row.endOffset)
         const vendorFlow = def.flow.steps.length > 1
         let values: Record<string, any> = {}
         def.fields.forEach((f, fi) => {
@@ -237,13 +239,13 @@ export function buildDemoData(
             // Data-only feeds (SAP / ENOVIA …) that other fields calculate from are stored on the part's entry. Every
             // system field is filled (never blank). Tables and counts stay with the dashboard feed (see ./feed).
             if (f.type === 'table' || f.countRows || f.source === 'calculated') return
-            values[f.key] = sampleValue(f, pi * 3 + ri + fi, mrd, part.partNo)
+            values[f.key] = sampleValue(f, pi * 3 + ri + fi, planEnd, part.partNo)
             return
           }
           if (scenario === 3 && fi % 2 === 1) return // draft = half filled
           // A number that sets how many rows another table gets (e.g. items rejected) stays small: 1–3.
           const drivesRows = f.type === 'number' && def.fields.some((t) => t.derivedRows?.from === 'count' && t.derivedRows.fieldKey === f.key)
-          values[f.key] = drivesRows ? 1 + ((pi + ri + fi) % 3) : sampleValue(f, pi * 3 + ri + fi, mrd, part.partNo)
+          values[f.key] = drivesRows ? 1 + ((pi + ri + fi) % 3) : sampleValue(f, pi * 3 + ri + fi, planEnd, part.partNo)
         })
         // Derived tables: SAP rows and rows pulled from an earlier activity first; then the sum rules (with the counts
         // that generate rows kept small and within their totals); then the rows generated from those counts.
@@ -277,7 +279,7 @@ export function buildDemoData(
         for (const f of def.fields) {
           if (!f.rowReview || !Array.isArray(values[f.key])) continue
           const state = scenario === 0 ? 'Approved' : scenario === 1 && vendorFlow ? 'Submitted' : scenario === 2 && vendorFlow ? 'Sent back' : 'Draft'
-          values[f.key] = seedReviewRows(f, values[f.key], state, pi + ri)
+          values[f.key] = seedReviewRows(f, values[f.key], state, pi + ri, addDays(planEnd, -10))
         }
 
         // Specific valid test scenarios for PP-03 (SOR sharing)
@@ -295,6 +297,59 @@ export function buildDemoData(
             { _sl: '2.2', category: 'Sheet Metal', requirement: 'Flange width tolerance +/-0.5mm vs +/-0.3mm', reason: 'Press brake repeatability', _stage: stage },
             { _sl: '2.3', category: 'Sheet Metal', requirement: 'Hole position tolerance 0.1mm vs 0.05mm', reason: 'Progressive die wear', _stage: stage }
           ]
+        }
+        // Part inspection (pp-11): one coherent case per state — the vendor inspects first, the PIC always inspects too.
+        // Dates follow the time plan (inspection from MRD − 2 months, done by MRD − 20 days), with the client's
+        // permutations: inspected after its target date but before MRD (a delay reason), and a correction timeline
+        // after MRD (reason for beyond MRD; deviation answered No = pending).
+        let sentBackComment = 'Please re-check the values and resubmit.'
+        if (def.id === 'pp-11') {
+          const d = (n: number) => addDays(mrd, n)
+          const target = d(-40)
+          const vendorRow = { vendor_date: d(-44), ecn: `ECN-26-${100 + pi}` }
+          // One NG point of a round; `accepted` = the PIC accepted it, `inReview` = with the PIC, else with the vendor.
+          const point = (round: number, by: string, cat: string, obs: string, date: string, plan: string, st?: 'accepted' | 'inReview') =>
+            ({ round, raised_by: by, cat, obs, date, plan, ...(st === 'accepted' ? { pic_decision: 'Accept', pic_remark: 'OK', _stage: 1, _outcome: 'Accepted', _log: [{ at: `${addDays(date, -3)}T10:00:00.000Z`, by: by === 'PIC' ? 'PIC' : 'Vendor', action: by === 'PIC' ? 'Added' : 'Submitted' }, { at: `${addDays(date, -2)}T11:00:00.000Z`, by: 'PIC', action: 'Accept', text: 'OK' }] } : st === 'inReview' ? { _stage: 0 } : {}) })
+          // A point carried into round 2 with the vendor's closure and both judgments (accepted when MSIL closed it).
+          const carried = (r: Record<string, any>, closure: string, vj: string, pj: string) => ({
+            point_no: r.point_no, raised_by: r.raised_by, cat: r.cat, obs: r.obs, round: 2, carried: 1, _carry: 'reinspection:1', _kept: ['point_no', 'raised_by', 'cat', 'obs'],
+            vendor_closure: closure, vendor_judgment: vj, pic_judgment: pj, ...(pj === 'Accept' ? { pic_decision: 'Accept', _stage: 1, _outcome: 'Accepted' } : {})
+          })
+          values = { inspection_applicability: 'Y', inspection_target_date: target, evidence_attachment: values.evidence_attachment }
+          if (scenario === 0 && pi % 3 === 2) {
+            values = { inspection_applicability: 'N', applicability_reason: 'Carry-over part, not in the PP trial list' }
+          } else if (scenario === 0 && pi % 2 === 0) {
+            values.first_inspection = [{ ...vendorRow, vendor_status: 'OK', evidence_file: `inspection_${part.partNo}.pdf`, msil_date: d(-42), msil_status: 'OK' }]
+          } else if (scenario === 0) {
+            // Round 1 accepted, re-inspection OK on both sides (a day after its target, within MRD: a delay reason).
+            values.first_inspection = [{ ...vendorRow, vendor_status: 'NG', msil_date: d(-42), msil_status: 'NG' }]
+            // Round 2: both points carried for closure, closed by the vendor and by MSIL → OK.
+            const r1 = [point(1, 'Vendor', 'Dimension', 'Hole position offset 0.3 mm', d(-30), 'Correct the drilling fixture', 'accepted'), point(1, 'PIC', 'Appearance', 'Flow mark near the clip', d(-30), 'Raise mould temperature', 'accepted')].map((r, i) => ({ ...r, point_no: i + 1 }))
+            values.ng_rows = [...r1, ...r1.map((r) => carried(r, 'Done and verified', 'Closed', 'Accept'))]
+            values.reinspection = [{ target_date: d(-30), vendor_date: d(-28), evidence: `reinspection_${part.partNo}.pdf`, msil_date: d(-27), reason: 'Tool maker selection delay', remark: 'New fixture arrived two days late' }]
+          } else if (scenario === 1 && pi % 2 === 0) {
+            // The vendor found NG and declared its point; it waits for the PIC (who also still inspects).
+            values.first_inspection = [{ ...vendorRow, vendor_status: 'NG' }]
+            values.ng_rows = [{ ...point(1, 'Vendor', 'Dimension', 'Hole position offset 0.3 mm', d(-25), 'Correct the drilling fixture', 'inReview'), point_no: 1 }]
+          } else if (scenario === 1) {
+            // Inspected before MRD, the correction after it: round 1 accepted, re-inspection 1 NG by the PIC; the vendor's
+            // round-2 correction timeline is after the MRD (reason for beyond MRD), and the PIC has not raised the
+            // deviation yet (No = deviation pending).
+            values.first_inspection = [{ ...vendorRow, vendor_status: 'OK', msil_date: d(-42), msil_status: 'NG' }]
+            // Round 2: the point carried for closure; the vendor says closed, MSIL not (beam still 0.5° high), so the
+            // vendor's new plan (after the MRD) waits for the PIC.
+            const p1 = { ...point(1, 'PIC', 'Performance', 'Beam pattern outside the limit', d(-33), 'Re-aim the reflector', 'accepted'), point_no: 1 }
+            values.ng_rows = [p1, { ...carried(p1, 'Reflector re-aimed', 'Closed', 'Reject'), pic_remark: 'Beam still 0.5° high', date: d(6), plan: 'New reflector bracket', mrd_reason: 'Tool maturation delay', mrd_remark: 'Bracket tool needs a second trial', _stage: 0 }]
+            values.reinspection = [{ target_date: d(-33), vendor_date: d(-33), evidence: `reinspection_${part.partNo}.pdf`, msil_date: d(-32) }]
+            values.deviation_raised = 'No'
+          } else if (scenario === 2) {
+            // Inspected after its target date but before MRD: a delay reason (and sent back for the wrong ECN).
+            values.first_inspection = [{ ...vendorRow, vendor_date: d(-30), ecn: 'ECN-25-031', vendor_status: 'OK', evidence_file: `inspection_${part.partNo}.pdf`, reason: 'Tool maker selection delay', remark: 'Fixture delivered late' }]
+            sentBackComment = 'Wrong ECN: inspect against the latest ECN and resubmit.'
+          } else if (scenario === 3) {
+            values.first_inspection = [{ vendor_date: d(-44) }]
+          }
+          for (const k of Object.keys(values)) if (values[k] === undefined) delete values[k]
         }
         if (!sumsFixed) fixSampleSums(def, values, countCols)
         // Make the random sample numbers satisfy the activity's sum rules so sample parts open without warnings.
@@ -365,7 +420,7 @@ export function buildDemoData(
         } else if (scenario === 2 && vendorFlow) {
           validationState = 'Sent back'
           history.push({ timestamp: '2026-10-12T10:00:00Z', persona: 'Vendor', action: 'Submitted' })
-          history.push({ timestamp: '2026-10-13T10:00:00Z', persona: 'PIC', actorName: part.pic, action: 'Sent back', comment: 'Please re-check the values and resubmit.' })
+          history.push({ timestamp: '2026-10-13T10:00:00Z', persona: 'PIC', actorName: part.pic, action: 'Sent back', comment: sentBackComment })
         } else if (scenario === 1 || scenario === 2) {
           // PIC-only activity: show it as approved so the list stays varied
           validationState = 'Approved'
@@ -394,16 +449,18 @@ export function buildDemoData(
   for (const def of activities) {
     const pulls = def.fields.filter((f) => f.derivedRows?.from === 'activity' || f.pullFrom)
     if (!pulls.length) continue
-    const srcIds = [...new Set(pulls.map((f) => (f.pullFrom ? f.pullFrom.activityId : (f.derivedRows as ActivityRows).activityId)))]
+    // The activity a pull reads (pullFrom, or rows derived from another activity).
+    const srcOf = (f: FieldDefinition) => (f.pullFrom ? f.pullFrom.activityId : f.derivedRows?.from === 'activity' ? f.derivedRows.activityId : '')
+    const srcIds = [...new Set(pulls.map(srcOf))]
     for (let i = entries.length - 1; i >= 0; i--) {
       const e = entries[i]
       if (e.activityId !== def.id) continue
       const srcs = entries.filter((x) => srcIds.includes(x.activityId) && x.partNo === e.partNo)
       const ready = srcIds.every((id) => srcs.some((x) => x.activityId === id && x.validationState === 'Approved'))
       const consistent = pulls.every((f) => {
-        const src = srcs.find((x) => x.activityId === (f.pullFrom ? f.pullFrom.activityId : (f.derivedRows as ActivityRows).activityId))?.values
+        const src = srcs.find((x) => x.activityId === srcOf(f))?.values
         if (f.pullFrom) return JSON.stringify(src?.[f.pullFrom.fieldKey] ?? null) === JSON.stringify(e.values[f.key] ?? null)
-        const want = pulledTableRows(f, activities, src?.[(f.derivedRows as ActivityRows).fieldKey]).rows
+        const want = pulledTableRows(f, activities, f.derivedRows?.from === 'activity' ? src?.[f.derivedRows.fieldKey] : undefined).rows
         const have: Record<string, any>[] = Array.isArray(e.values[f.key]) ? e.values[f.key] : []
         return want.length === have.length && want.every((w, j) => Object.entries(w).every(([k, v]) => String(have[j]?.[k] ?? '') === String(v ?? '')))
       })
@@ -633,26 +690,7 @@ function seedExceptions(entries: ActivityEntry[], parts: PartRecord[]): DelayRea
   // Open action assigned to SIC — SIC "needs attention".
   act(find('95100-M82P10', 'pp-2'), 5, 'Approve ECN transfer of trim history', 'SIC', 'Open', '2026-10-23', 'Review and approve the pending history transfer.', 'PIC', 'Anita Desai')
 
-  // ── NG (no-go) rounds on the NG-tracked activity (pp-11) ──
-  const ngEntry = find('31100-M74LD0', 'pp-11') ?? find('71811-M82P00', 'pp-11')
-  if (ngEntry) {
-    const openRound: NgRound = {
-      round: 1,
-      reason: 'Leak test failed at joint 2 — resubmit after rework.',
-      by: 'PIC',
-      byName: picByPart.get(ngEntry.partNo) ?? 'Rahul Verma',
-      at: '2026-10-12T10:00:00Z',
-      targetDate: '2026-10-22'
-    }
-    ngEntry.ngRounds = [...(ngEntry.ngRounds ?? []), openRound]
-  }
-  const ngEntry2 = find('35520-M68P00', 'pp-11')
-  if (ngEntry2 && ngEntry2 !== ngEntry) {
-    ngEntry2.ngRounds = [
-      { round: 1, reason: 'Crimp height out of spec.', by: 'PIC', byName: picByPart.get(ngEntry2.partNo) ?? 'Suresh Nair', at: '2026-10-08T10:00:00Z', targetDate: '2026-10-14', resolvedAt: '2026-10-13T10:00:00Z' },
-      { round: 2, reason: 'Pull-out force still below minimum — resubmit.', by: 'PIC', byName: picByPart.get(ngEntry2.partNo) ?? 'Suresh Nair', at: '2026-10-13T10:00:00Z', targetDate: '2026-10-25' }
-    ]
-  }
+  // Part inspection (pp-11) keeps its correction rounds in its own tables (no separate NG rounds).
 
   // ── Delay reasons: one awaiting PIC review, one accepted, one sent back ──
   const delayReasons: DelayReason[] = []

@@ -49,6 +49,28 @@ export function validateDraft(draft: BuilderDraft): ValidationMessage[] {
       })
     }
   }
+  // Every role that fills a field (or a table column) needs a step in the flow, or nobody can enter it.
+  const fillers = new Set<string>()
+  for (const f of draft.fields) {
+    if (f.dataOnly || f.source === 'calculated') continue
+    if (f.enteredBy && f.enteredBy !== 'System' && f.enteredBy !== 'Admin') fillers.add(f.enteredBy)
+    for (const c of f.columns ?? []) if (c.enteredBy && c.enteredBy !== 'System' && c.enteredBy !== 'Admin' && !c.calc) fillers.add(c.enteredBy)
+  }
+  const stepRoles = new Set(draft.flow.steps.map((s) => s.role as string))
+  for (const r of fillers) {
+    if (!stepRoles.has(r)) msgs.push({ severity: 'error', message: `Some fields are filled by the ${r}, but the flow has no ${r} step. In Flow, pick ${r === 'Vendor' ? '“Vendor → PIC Validation”' : 'a template'} or add a ${r} step.` })
+  }
+  for (const f of draft.fields) {
+    if ((f.type === 'dropdown' || f.type === 'multiSelect') && !f.optionsFrom && !(f.options ?? []).length && f.source === 'manual') {
+      msgs.push({ severity: 'error', message: `Dropdown "${f.label || f.key}" has no choices: add them or pick a master list.` })
+    }
+  }
+  // Planned dates: a window, or technical categories with their own windows.
+  if (!(draft.timelineTemplate ?? []).length) {
+    const w = draft.defaultWindow
+    if (!w) msgs.push({ severity: 'error', message: 'Timeline: set the planned window (start and end, days before MRD).' })
+    else if (w.startOffset > w.endOffset) msgs.push({ severity: 'error', message: 'Timeline: the start must be before the end.' })
+  }
   if (draft.flow.steps.length === 0) {
     msgs.push({ severity: 'error', message: 'No approval flow steps defined.' })
   }

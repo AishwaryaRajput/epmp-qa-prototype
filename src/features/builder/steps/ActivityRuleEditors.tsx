@@ -4,13 +4,13 @@
  * activity settings (parameters) and the stage macro button (C9). Everything only edits config.
  */
 import { useState } from 'react'
-import type { ActivityParameter, BuilderDraft, FieldDefinition, GroupReview, ValidationRule, Operand, DeviationTrigger } from '../../../domain'
+import type { ActivityDefinition, ActivityParameter, BuilderDraft, FieldDefinition, GroupReview, ValidationRule, Operand, DeviationTrigger } from '../../../domain'
 import { Button } from '../../../components'
 import { buildStage } from '../../../domain/stageMacro'
 import { PERSONAS } from '../../../store/personaStore'
 import type { PersonaId } from '../../../store/personaStore'
 import { useQAStore } from '../../../store/qaStore'
-import { describeOperand } from '../../../engine'
+import { describeOperand, raisedAnswers } from '../../../engine'
 import { ConditionEditor, OperandPicker, delBtn, inp, labelOfEnv, linkBtn, sel } from './RuleEditors'
 import type { RuleEnv } from './RuleEditors'
 
@@ -421,6 +421,28 @@ export function GroupReviewsEditor({ groups, onChange, env }: { groups: GroupRev
   )
 }
 
+// ── Send back to the vendor when … ──────────────────────────────────────────────
+
+export function SendBackWhenEditor({ value, onChange, env }: { value: ActivityDefinition['sendBackWhen']; onChange: (v: ActivityDefinition['sendBackWhen']) => void; env: RuleEnv }) {
+  return (
+    <div className={card}>
+      <div className="mb-1 flex items-center justify-between">
+        <h3 className={h3}>Send back to the vendor</h3>
+        <label className="flex items-center gap-1.5 text-xs">
+          <input type="checkbox" checked={!!value} onChange={(e) => onChange(e.target.checked ? { when: { op: 'AND', items: [] }, comment: '' } : undefined)} aria-label="Send the form back when a condition holds" />
+          Send a submitted form back when a condition holds (checked on save)
+        </label>
+      </div>
+      {value && (
+        <div className="space-y-2 text-xs">
+          <ConditionEditor value={value.when} onChange={(when) => onChange({ ...value, when })} env={env} />
+          <input value={value.comment} onChange={(e) => onChange({ ...value, comment: e.target.value })} placeholder="Comment the vendor sees" className={`${sel} w-full`} aria-label="Send back comment" />
+        </div>
+      )}
+    </div>
+  )
+}
+
 // ── C8: conditional deviation ───────────────────────────────────────────────────
 
 export function DeviationEditor({ dev, onChange, env }: { dev: DeviationTrigger | undefined; onChange: (d: DeviationTrigger | undefined) => void; env: RuleEnv }) {
@@ -453,10 +475,24 @@ export function DeviationEditor({ dev, onChange, env }: { dev: DeviationTrigger 
             <span className="w-28 font-medium">Ask first</span>
             <select value={dev.raisedField ?? ''} onChange={(e) => onChange({ ...dev, raisedField: e.target.value || undefined })} className={sel} aria-label="Deviation raised field">
               <option value="">— no “Deviation raised” question —</option>
-              {env.fields.filter((f) => f.type === 'yesNo').map((f) => <option key={f.key} value={f.key}>{f.label || f.key}</option>)}
+              {dev.raisedField && !env.fields.some((f) => f.key === dev.raisedField) && <option value={dev.raisedField}>{dev.raisedField} (pop-up only)</option>}
+              {env.fields.filter((f) => f.type === 'yesNo' || f.type === 'dropdown').map((f) => <option key={f.key} value={f.key}>{f.label || f.key}</option>)}
             </select>
-            <span className="text-[var(--color-muted)]">Yes / No field; the E-Doc number is needed only for Yes</span>
           </div>
+          {dev.raisedField && (
+            <div className="flex flex-wrap items-center gap-2 pl-5">
+              {(['yes', 'no', 'notApplicable'] as const).map((k) => {
+                const ans = raisedAnswers(dev)
+                const label = { yes: 'Yes (E-Doc needed)', no: 'No (deviation pending, stays open)', notApplicable: 'Not applicable (closes)' }[k]
+                return (
+                  <label key={k} className="flex items-center gap-1">
+                    <span>{label}</span>
+                    <input value={ans[k]} onChange={(e) => onChange({ ...dev, raisedValues: { ...ans, [k]: e.target.value } })} className={`${inp} w-28`} aria-label={`Answer ${label}`} />
+                  </label>
+                )
+              })}
+            </div>
+          )}
           <label className="flex items-center gap-1.5">
             <input type="checkbox" checked={dev.fetchStatus !== false} onChange={(e) => onChange({ ...dev, fetchStatus: e.target.checked ? undefined : false })} />
             Look up the deviation approval status in E-Doc
@@ -476,6 +512,12 @@ export function DeviationEditor({ dev, onChange, env }: { dev: DeviationTrigger 
                 <option value="">— field —</option>
                 {env.fields.map((f) => <option key={f.key} value={f.key}>{f.label || f.key}</option>)}
               </select>
+            </div>
+          )}
+          {dev.popupOnly && dev.manualStatus && (
+            <div className="flex flex-wrap items-center gap-2 pl-5">
+              <span className="font-medium">Status choices</span>
+              <input value={(dev.statusOptions ?? ['Approved', 'Pending', 'Rejected']).join(', ')} onChange={(e) => onChange({ ...dev, statusOptions: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) })} className={`${inp} w-72`} aria-label="Approval status choices" />
             </div>
           )}
           <label className="flex items-center gap-1.5">

@@ -77,16 +77,70 @@ const BASE_MODELS: ModelRecord[] = [
 export const SEED_MODELS: ModelRecord[] = BASE_MODELS.map((m) => ({ ...m, archetypeId: 'ARC-001' }))
 
 /**
- * NP1 template rows: every PP activity (pp-1 … pp-16), placed in the PP window.
- * Offsets are calendar days from the PP milestone MRD of each part's model.
+ * NP1 template rows, timed as in the client's "Development time plan" (NP1, except Engine / TM): start by and complete
+ * by, in calendar days from the MRD of the activity's milestone (PP, MPP or Pilot/SOP). MRD is the deciding date: every
+ * plan ends before it (1 month = 30 days). IFM alone runs past it by design (complete by SOP + 3 months).
  */
-const PP_OFFSETS: Record<string, { startOffset: number; endOffset: number }> = {
-  'pp-1': { startOffset: -23, endOffset: -4 },
-  'pp-2': { startOffset: -23, endOffset: 1 },
-  'pp-3': { startOffset: -23, endOffset: 2 },
-  'pp-10': { startOffset: -23, endOffset: 7 }
+const M = 30
+export const PLAN_OFFSETS: Record<string, { startOffset: number; endOffset: number }> = {
+  // PP
+  'pp-1': { startOffset: -6 * M, endOffset: -5 * M }, // drawing received by vendor
+  'pp-2': { startOffset: -6 * M, endOffset: -4 * M }, // spec meeting initiated … signed / E-Doc approval
+  'pp-3': { startOffset: -6 * M, endOffset: -4 * M }, // SOR compliance: spec meeting + 1 month
+  'pp-4': { startOffset: -3 * M, endOffset: -1 * M }, // Tier-2 audit and status
+  'pp-5': { startOffset: -3 * M, endOffset: -1 * M },
+  'pp-6': { startOffset: -8 * M, endOffset: -7 * M }, // Mizenboshi: spec meeting − 2 months
+  'pp-7': { startOffset: -8 * M, endOffset: -6 * M }, // DMU data study
+  'pp-8': { startOffset: -4 * M, endOffset: -3 * M }, // SES NR study
+  'pp-9': { startOffset: -4 * M, endOffset: -2 * M }, // off tool condition
+  'pp-10': { startOffset: -2 * M, endOffset: -1 * M }, // part inspection (vendor)
+  'pp-11': { startOffset: -2 * M, endOffset: -20 }, // part inspection (MSIL)
+  'pp-12': { startOffset: -5 * M, endOffset: -20 }, // MISP: spec meeting … MRD − 20 days
+  'pp-13': { startOffset: -5 * M, endOffset: -1 * M }, // parts for MSIL lab testing
+  'pp-14': { startOffset: -2 * M, endOffset: -20 }, // BCF
+  'pp-15': { startOffset: -4 * M, endOffset: -20 }, // painted parts test
+  'pp-16': { startOffset: -45, endOffset: -20 }, // special part list observation closure
+  'pp-17': { startOffset: -8 * M, endOffset: -7 * M }, // process benchmarking
+  'pp-18': { startOffset: -4 * M, endOffset: -20 },
+  // MPP
+  'mpp-1': { startOffset: -2 * M, endOffset: -1 * M }, // off tool – off process
+  'mpp-2': { startOffset: -45, endOffset: -15 }, // PP Hinkai closure
+  'mpp-3': { startOffset: -2 * M, endOffset: -20 }, // SOR observation closure
+  'mpp-4': { startOffset: -3 * M, endOffset: -1 * M }, // lab testing (MPP)
+  'mpp-5': { startOffset: -2 * M, endOffset: -1 * M }, // process audit
+  'mpp-6': { startOffset: -1 * M, endOffset: -15 }, // process capability and MSA
+  'mpp-7': { startOffset: -2 * M, endOffset: -1 * M }, // homologation marking check
+  'mpp-8': { startOffset: -2 * M, endOffset: -1 * M },
+  'mpp-9': { startOffset: -2 * M, endOffset: -20 },
+  'mpp-10': { startOffset: -2 * M, endOffset: -1 * M }, // spare kit part development
+  'mpp-11': { startOffset: -45, endOffset: -20 },
+  'mpp-12': { startOffset: -2 * M, endOffset: -20 }, // SOR adherence (SOR observation closure)
+  // Pilot / SOP
+  'sop-1': { startOffset: -2 * M, endOffset: -1 * M },
+  'sop-2': { startOffset: -2 * M, endOffset: -1 * M },
+  'sop-3': { startOffset: -2 * M, endOffset: -20 },
+  'sop-4': { startOffset: -2 * M, endOffset: -20 },
+  'sop-5': { startOffset: -45, endOffset: -15 }, // MPP Hinkai closure
+  'sop-6': { startOffset: -2 * M, endOffset: -20 }, // BCF (Pilot)
+  'sop-7': { startOffset: -2 * M, endOffset: -1 * M }, // PPAP
+  'sop-8': { startOffset: -2 * M, endOffset: -1 * M },
+  'sop-9': { startOffset: -2 * M, endOffset: -1 * M },
+  'sop-10': { startOffset: -2 * M, endOffset: -1 * M }, // limit sample approval
+  'sop-11': { startOffset: -15, endOffset: 3 * M }, // IFM: Pilot MRD − 15 days … SOP + 3 months
+  'sop-12': { startOffset: -2 * M, endOffset: -1 * M },
+  'sop-13': { startOffset: -2 * M, endOffset: -1 * M },
+  'sop-14': { startOffset: -2 * M, endOffset: -1 * M },
+  'sop-15': { startOffset: -70, endOffset: -10 }, // PPVT: MPP MRD − 1 month … MPP MRD + 1 month
+  'sop-16': { startOffset: -70, endOffset: -10 },
+  'sop-17': { startOffset: -2 * M, endOffset: -1 * M } // are-you-ready confirmation
 }
-export const SEED_TEMPLATE_ROWS: TemplateRow[] = ALL_BLUEPRINTS.flatMap((a) => {
+
+/**
+ * The activities this prototype is configured with (all their template rows). The rest of the activity library
+ * (ALL_BLUEPRINTS) stays in code for reference but is not seeded; an Admin can still build activities in the Builder.
+ */
+export const PROTOTYPE_ACTIVITY_IDS = ['pp-1', 'pp-2', 'pp-3', 'pp-4', 'pp-5', 'pp-6', 'pp-9', 'pp-11', 'pp-16', 'mpp-1', 'mpp-5', 'mpp-7', 'mpp-12', 'sop-9', 'sop-15']
+const LIBRARY_TEMPLATE_ROWS: TemplateRow[] = ALL_BLUEPRINTS.flatMap((a) => {
   // Activities with a timeline template get one row per (milestone × sub-type) the template targets (across all
   // categories). Resolution uses each row's own sub-type MRD; getFilteredData only creates an instance for a part
   // when its model has that sub-type's MRD. Other activities keep a single PP row.
@@ -117,9 +171,16 @@ export const SEED_TEMPLATE_ROWS: TemplateRow[] = ALL_BLUEPRINTS.flatMap((a) => {
     section: 'NP1',
     activityId: a.id,
     milestoneId: ACTIVITY_MILESTONE[a.id] ?? 'PP',
-    ...(PP_OFFSETS[a.id] ?? { startOffset: -23, endOffset: 3 })
+    ...(PLAN_OFFSETS[a.id] ?? { startOffset: -2 * M, endOffset: -1 * M })
   }]
 })
+export const SEED_TEMPLATE_ROWS: TemplateRow[] = LIBRARY_TEMPLATE_ROWS.filter((r) => PROTOTYPE_ACTIVITY_IDS.includes(r.activityId))
+const CONFIGURED = ALL_BLUEPRINTS.filter((a) => SEED_TEMPLATE_ROWS.some((r) => r.activityId === a.id))
+/** Library activities / rows left out of the prototype: removed once from stored data (store v78). */
+export const UNCONFIGURED = {
+  activityIds: ALL_BLUEPRINTS.filter((a) => !CONFIGURED.includes(a)).map((a) => a.id),
+  rowIds: LIBRARY_TEMPLATE_ROWS.filter((r) => !PROTOTYPE_ACTIVITY_IDS.includes(r.activityId)).map((r) => r.id)
+}
 /**
  * Governance seed: one archetype whose WBS template holds every existing QA activity (one QA object each, in trial
  * order). New QA objects added to it (or to new archetypes) show up in the Activity Builder.
@@ -131,7 +192,7 @@ export const SEED_ARCHETYPES: ProjectArchetype[] = [
     name: 'Vehicle Development – QA',
     description: 'QA activities for a new vehicle model: Prototype (PP), Mass Pre-Production (MPP) and Pilot/SOP trials.',
     active: true,
-    wbs: ALL_BLUEPRINTS.map((a, i) => ({
+    wbs: CONFIGURED.map((a, i) => ({
       id: `wbs-${i + 1}`,
       name: a.name,
       type: 'QA' as const,
@@ -142,11 +203,13 @@ export const SEED_ARCHETYPES: ProjectArchetype[] = [
 ]
 
 /** Seed activity definitions: the PP activity list only (see ./ppActivities), linked to the seed archetype. */
-export const SEED_ACTIVITIES: ActivityDefinition[] = ALL_BLUEPRINTS.map((a) => ({
+export const SEED_ACTIVITIES: ActivityDefinition[] = CONFIGURED.map((a) => ({
   ...a,
   archetypeId: SEED_ARCHETYPE_ID,
   wbsObjectId: SEED_ARCHETYPES[0].wbs.find((o) => o.activityId === a.id)!.id,
   defaultMilestoneId: ACTIVITY_MILESTONE[a.id] ?? 'PP',
+  // The planned window the Builder shows (Timeline step) for activities without technical categories.
+  ...(a.timelineTemplate?.length ? {} : { defaultWindow: PLAN_OFFSETS[a.id] ?? { startOffset: -2 * M, endOffset: -1 * M } }),
 }))
 /** Part master: empty. Parts are added by the Department Co-ordinator, a PIC or Admin. */
 export const MOCK_PART_LIST: PartRecord[] = []

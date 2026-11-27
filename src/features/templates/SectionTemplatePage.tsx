@@ -110,7 +110,12 @@ function RowForm({
         ) : (
           <select
             value={form.activityId}
-            onChange={(e) => set('activityId', e.target.value)}
+            onChange={(e) => {
+              set('activityId', e.target.value)
+              // The activity's own trial is the usual milestone: pre-pick it (still changeable).
+              const trial = activities.find((a) => a.id === e.target.value)?.defaultMilestoneId
+              if (trial && !form.milestoneId) set('milestoneId', trial)
+            }}
             className={`w-full rounded-lg border px-3 py-2 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-[#bfdbfe]
               ${errors.activityId ? 'border-[var(--color-destructive)]' : 'border-[var(--color-border)]'}`}
           >
@@ -493,7 +498,7 @@ export function SectionTemplatePage() {
                     <td className="px-4 py-3 font-medium text-[var(--color-text)] max-w-[240px]">
                       <div className="truncate" title={activity?.name}>{activity?.name ?? row.activityId}</div>
                     </td>
-                    <td className="px-3 py-3 text-[var(--color-muted)]">{milestone?.label ?? row.milestoneId}</td>
+                    <td className="px-3 py-3 text-[var(--color-muted)]">{milestone?.label ?? row.milestoneId}{row.subType ? ` · ${row.subType}` : ''}</td>
                     <td className="px-3 py-3 text-center tabular-nums text-[var(--color-muted)]">{fmtOffset(row.startOffset)}</td>
                     <td className="px-3 py-3 text-center tabular-nums text-[var(--color-muted)]">{fmtOffset(row.endOffset)}</td>
                     {isSectionAdmin && (

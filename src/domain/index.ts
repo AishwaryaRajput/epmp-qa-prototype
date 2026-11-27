@@ -28,7 +28,8 @@ export type FieldType =
 export interface TableColumn {
   key: string
   label: string
-  type: 'text' | 'longText' | 'number' | 'date' | 'dropdown'
+  /** 'file': the cell holds the name of a file attached in EPMP (e.g. re-inspection evidence). */
+  type: 'text' | 'longText' | 'number' | 'date' | 'dropdown' | 'file'
   options?: string[] // for dropdown columns
   /** Dropdown column: take the options from this master list (Governance → Master lists) instead of `options`. */
   optionsFrom?: string
@@ -59,6 +60,17 @@ export interface TableColumn {
   requiredRule?: ConditionNode
   /** The column's owner fills it only after the row was accepted (e.g. the actual closure date of an accepted plan). */
   fillAfterAccept?: boolean
+  /** Read-only on a row where this holds (e.g. a point carried from the previous round keeps its observation). */
+  lockRule?: ConditionNode
+  /** Told to the cell's owner in a cell `lockRule` keeps locked (e.g. "Fill the tool dates above first"). */
+  lockMessage?: string
+  /**
+   * Filled by the system when a row is added (read-only): `author` = the role adding the row (e.g. "NG raised by"),
+   * `field` = the current value of that field of the activity (e.g. the current round).
+   */
+  autoFill?: { from: 'author' } | { from: 'field'; key: string }
+  /** This cell is filled by the role named in another column of the row (e.g. the role that raised the point). */
+  ownerFrom?: string
   /** Calculated per row (read-only): field operands read this row's cells first, then the entry's fields — e.g. Shortage = Volume − Capacity observed. */
   calc?: CalcSpec
 }
@@ -100,6 +112,11 @@ export interface RowReviewStage {
   rejectTo: RowReviewRoute[]
   /** Dropdown column whose options are the route labels; the reviewer picks the destination there. */
   routeColumn?: string
+  /**
+   * The decision is also written into `column` on a row where that column is still empty (and `when` holds): e.g. MSIL's
+   * Accept / Reject of a point the vendor reports closed is kept as the point's closure decision.
+   */
+  recordTo?: { column: string; when?: ColumnCondition }
 }
 
 /** A destination for a rejected row: close it, return it to the Vendor, or return it to an earlier stage's role. */
@@ -110,7 +127,48 @@ export interface RowReviewRoute {
 
 /** Each row of a `table` field is decided stage by stage. A row is Closed when its last stage accepts or a stage closes it. */
 export interface RowReview {
+  /** The filler sends each row to the first stage on its own, as soon as it is complete ("Send to MSIL"), without submitting the form. */
+  sendEachRow?: boolean
   stages: RowReviewStage[]
+  /** false = every row closed does not approve the form (more follows, e.g. a re-inspection); the reviewer approves it. */
+  approveWhenClosed?: boolean
+  /** The reviewers may add their own rows at any time (e.g. the PIC's NG points); the vendor then completes them. */
+  reviewerAddsRows?: boolean
+  /**
+   * The whole set moves together: a stage starts only once every row has passed the stages before it (e.g. the SIC
+   * decides only when the PIC has accepted every point; the DPM only when the SIC has). A row sent back comes again
+   * alone; the rows already accepted stay accepted.
+   */
+  wholeSet?: boolean
+  /**
+   * How these roles (e.g. the Vendor) see the review: never an acceptance (only "Sent back"), and every reviewer as one
+   * name (e.g. "MSIL"), in the row history too.
+   */
+  outsideView?: { roles: PersonaId[]; reviewersAs: string }
+  /**
+   * The filler's submit counts as accepted at once (no reviewer click needed): the round closes and what follows opens
+   * (e.g. the re-inspection). The reviewer of the last stage can still object (✕ with a remark) while `objectWhile`
+   * holds for the row; the row then goes back to the filler.
+   */
+  acceptOnSubmit?: boolean
+  /** Row condition (with the form's values) while the reviewer may still object to a row accepted on submit. */
+  objectWhile?: ConditionNode
+  /**
+   * An accepted row where this holds goes back to the filler on save (e.g. MSIL judged a point "Not closed" and the
+   * vendor owes a new plan and target date); their next submit accepts it again (acceptOnSubmit).
+   */
+  reopenWhen?: ConditionNode
+}
+
+/** One entry of a row's history: who, when, what (with the comment and the cells they changed). */
+export interface RowLogEntry {
+  at: string
+  by: string
+  action: string
+  text?: string
+  /** Where a send-back went (a role). */
+  to?: string
+  changes?: { column: string; from: string; to: string }[]
 }
 
 export type FieldSource =
@@ -146,6 +204,11 @@ export type Operand =
   | { kind: 'today' }
   /** The MRD of the part's milestone (sub-type aware). */
   | { kind: 'mrd' }
+  /**
+   * The latest date entered anywhere on the form: every date field and every date cell of its tables, leaving out
+   * what the system calculates or fills. "Latest date > MRD" = the activity has a date beyond MRD.
+   */
+  | { kind: 'latestDate' }
   | { kind: 'plannedStart' }
   | { kind: 'plannedEnd' }
   /** A core part attribute, e.g. department, section, model. */
@@ -180,6 +243,8 @@ export type ConditionNode = Condition | ConditionGroup
 export interface FieldRule {
   when: ConditionNode
   action: 'show' | 'hide' | 'makeMandatory' | 'makeOptional' | 'makeReadOnly' | 'makeEditable'
+  /** Read-only rule: told to the filler under the locked field (e.g. "Fill the Tool Trial dates first"). */
+  message?: string
 }
 
 /** What a calculated field takes as its value. `blank` clears the field. */
@@ -198,8 +263,9 @@ export type CalcValue =
    *  - sum:     the total of the given columns (each `{ table, column }`) over all rows
    *  - count:   the number of rows (of each listed table) where `where` holds (a row rule; absent = every row)
    *  - countBy: "A 2 · B 1" — rows per value of `column`, over the listed tables (blank values skipped)
+   *  - max:     the latest date / largest number in `column` over the rows (e.g. the latest correction timeline)
    */
-  | { kind: 'aggregate'; fn: 'sum' | 'count' | 'countBy'; sources: { table: string; column?: string }[]; where?: ConditionNode }
+  | { kind: 'aggregate'; fn: 'sum' | 'count' | 'countBy' | 'max'; sources: { table: string; column?: string }[]; where?: ConditionNode }
 
 /** C2: ordered IF / THEN table. The first matching row wins; `else` is used when none match (default: blank). */
 export interface CalcSpec {
@@ -373,10 +439,15 @@ export interface DeviationTrigger {
   /** Raise a Deviation record that moves through the activity's approval chain (PIC → SIC → DPM). Default on. */
   approvalChain?: boolean
   /**
-   * Y / N field "Deviation raised". When set, the pop-up first asks whether a deviation was raised; the E-Doc number
-   * (and status) are needed only when the answer is Yes.
+   * Field "Deviation raised". When set, the pop-up first asks whether a deviation was raised: Yes needs the E-Doc
+   * number (and status); No leaves the deviation pending (the activity stays open for the PIC, shown as "Deviation
+   * pending", until the E-Doc number is entered and the answer is Yes); Not applicable needs nothing.
    */
   raisedField?: string
+  /** The stored answers for Yes / No / Not applicable (default "Yes", "No", "Not applicable"). */
+  raisedValues?: { yes: string; no: string; notApplicable?: string }
+  /** Approval status choices when the status is not a form field (pop-up only); default Approved / Pending / Rejected. */
+  statusOptions?: string[]
   /** The approval status can also be picked by hand (from the status field's options), not only fetched. */
   manualStatus?: boolean
   /** The deviation answers live only in the pop-up (and the banner above the form), not as form fields; still required before Approve. */
@@ -435,6 +506,12 @@ export type DerivedRows =
       labelColumn: string
       /** Column of THIS table that receives that label (linked, read-only). */
       targetLabelColumn: string
+      /**
+       * The filler may delete a generated row (e.g. a disagreed point the vendor now agrees to): its count goes down by
+       * one, so the source row's totals no longer add up until the filler moves that item elsewhere (e.g. Agree or Not
+       * applicable). Deleted rows are kept, with who and when, in `<field>__deleted`.
+       */
+      rowsDeletable?: boolean
     }
 
 export interface FieldDefinition {
@@ -467,9 +544,30 @@ export interface FieldDefinition {
    * next cycle. Checked on the values before any row is added, so one save adds at most one row. `sendBack` returns a
    * submitted form to its filler with that comment (e.g. "Re-PPVT: enter fresh PPVT results"). The rows count beyond maxRows.
    */
-  nextRow?: { when: ConditionNode; sendBack?: string }
+  nextRow?: {
+    when: ConditionNode
+    sendBack?: string
+    /** A started row nobody has filled yet is withdrawn on save once this stops holding (e.g. a point was sent back). */
+    keepWhile?: ConditionNode
+    /**
+     * Starting row n closes round n of another table's items (NG points, Non-OT reasons…): the items of round n still
+     * open (`when`, a row condition) are carried into round n + 1 as new rows — `keep` columns copied, `fromColumn`
+     * set to the item's number — so each is judged again (closure) in the next round.
+     */
+    /**
+     * `copy`: cells written into another column of the carried copy — the first filled of `from` (e.g. the point's
+     * original timeline: its own "Original timeline", else its target date; the timeline to meet: its target date).
+     */
+    carry?: { table: string; roundColumn: string; when?: ConditionNode; keep: string[]; fromColumn?: string; copy?: { to: string; from: string[] }[] }
+  }
   /** For a `table` field: only the latest row can be edited; earlier rows are kept read-only as history. */
   lockEarlierRows?: boolean
+  /**
+   * For a `table` field: a column whose value is each row's status (e.g. "Overdue", "Closed on time"), shown as a
+   * coloured chip and counted in each round's header and on My Work. `onTime` / `late` = the values the on-time %
+   * counts. Tones: neutral / accent / success / warning / danger.
+   */
+  rowStatus?: { column: string; tones?: Record<string, 'neutral' | 'accent' | 'success' | 'warning' | 'danger'>; onTime?: string; late?: string }
   /**
    * For a `table` field: 'form' shows each row as a card of labelled fields (only the columns that apply to that row),
    * instead of a wide grid — for tables with many conditional columns, e.g. one PPVT record. Absent = 'table'.
@@ -477,6 +575,21 @@ export interface FieldDefinition {
   layout?: 'table' | 'form'
   /** For a `table` field: only these roles may add / remove rows (absent = anyone who owns a column). */
   addRowsBy?: PersonaId[]
+  /** For a `table` field: rows are shown under a heading per value of this column (e.g. "Round 1", "Round 2"). */
+  groupRowsBy?: string
+  /**
+   * For a `table` field: each row is shown inside a group of that table (e.g. a round), not on its own — row n in group
+   * n + groupOffset, at the top of the group (e.g. the first inspection in round 1, re-inspection n in round n + 1).
+   */
+  showUnderGroupsOf?: string
+  groupOffset?: number
+  /**
+   * For a `table` field whose rows are rounds (other tables shown inside it, no groupRowsBy): card titles — `first` for
+   * round 1, `next` for later rounds with {n} = the repeat number (e.g. "PPVT", "Re-PPVT {n}").
+   */
+  groupTitles?: { first: string; next: string }
+  /** For a `table` shown inside another's groups: the reviewer can switch on a Vendor | own-values comparison with that table's row. */
+  compareWith?: string
   /** Hidden from these roles (while `when` holds; absent = always), e.g. the Vendor's values from the PIC until the PIC has entered their own. */
   hiddenFrom?: { roles: PersonaId[]; when?: ConditionNode }
   /** For a `comparison` field: the pairs shown side by side (e.g. Vendor vs PIC), with mismatches highlighted. */
@@ -630,6 +743,16 @@ export interface ActivityDefinition {
   name: string
   scope: Scope // Applicability scope: NewPart, ECN, Both
   fields: FieldDefinition[]
+  /**
+   * Cascading delay (client points 182, 183): the activity's dated steps in order (e.g. tool cutting start → cutting end
+   * → assembly … → OT). An actual later than its plan pushes every later step not yet done by the same number of days:
+   * a risk pop-up lists them when the date is entered, and the activity — and the `downstream` activities of the same
+   * part (e.g. Part inspection) not yet approved — count as "at risk".
+   */
+  cascade?: {
+    steps: { label: string; planned: string; actual: string }[]
+    downstream?: string[]
+  }
   /** Sum-matching rules checked on Save / Submit (see ValidationRule). */
   validationRules?: ValidationRule[]
   /** Numbers rules can use, e.g. "days before MRD for the system target date". */
@@ -638,6 +761,12 @@ export interface ActivityDefinition {
   groupReviews?: GroupReview[]
   /** C8: raise an E-Doc deviation when this condition holds. */
   deviation?: DeviationTrigger
+  /** A submitted form goes back to the vendor, with this comment, when the condition holds after a save (e.g. NG points need the vendor's plan). */
+  sendBackWhen?: { when: ConditionNode; comment: string }
+  /** Approve is offered (and allowed) only while this holds, e.g. the case is not open. Absent = always. */
+  approveWhen?: ConditionNode
+  /** Shown to the approver while approveWhen does not hold (what is still missing before Approve appears). */
+  approveHint?: string
   /** Saved Live-preview test cases; re-run in the Builder with one click. */
   testScenarios?: TestScenario[]
   flow: ApprovalFlow
@@ -665,6 +794,16 @@ export interface ActivityDefinition {
    */
   delayPopup?: boolean
   /**
+   * MRD is the deciding date: these roles are alerted when they pick a date after the MRD (so a date beyond MRD is a
+   * conscious choice; it needs an MSIL deviation). Absent = the Vendor; empty = no alert.
+   */
+  mrdAlertRoles?: PersonaId[]
+  /**
+   * How these roles (e.g. the Vendor) see the activity's reviewers: every MSIL role under one name (e.g. "MSIL") in
+   * send-back banners, delay-reason replies and the history. Item reviews take it too (RowReview.outsideView).
+   */
+  outsideView?: { roles: PersonaId[]; reviewersAs: string }
+  /**
    * Admin-set. When true, the vendor may enter their own planned start/end for a part on this activity.
    * Once set, tracking (planned dates, RYG, overdue) follows the vendor timeline instead of the
    * template's MRD-offset dates. The vendor can update it; prior values are kept for the strikethrough view.
@@ -690,6 +829,11 @@ export interface ActivityDefinition {
    * applicable "MRD − X" day offsets per milestone sub-type. Display/config only — does not drive date tracking yet.
    */
   timelineTemplate?: TimelineTemplateEntry[]
+  /**
+   * The planned window for an activity without technical categories: start / end as days from the MRD (negative =
+   * before). Publishing places the activity in every section with it; Department Co-ordinators can adjust per section.
+   */
+  defaultWindow?: { startOffset: number; endOffset: number }
   /**
    * Set when Admin deletes the activity. A retired activity is hidden from the Activity library and cannot be used
    * for anything new (template rows, builder), but existing template rows, entries and dashboards keep working.
@@ -1065,6 +1209,21 @@ export interface HistoryLog {
   actorName?: string
   action: string // e.g., 'Submitted', 'Sent back', 'Approved', 'Edited field X'
   comment?: string
+  /** What this save changed, line by line (engine/changeLog): shown in the History tab. */
+  changes?: HistoryChange[]
+}
+
+/**
+ * One line of a save in the History tab: a field or table cell changed (old → new), a row added or deleted (with what
+ * it said), or a row decided / sent back. `kind` drives the History filter; `vendor` = the Vendor may see this line.
+ */
+export interface HistoryChange {
+  label: string
+  op: 'set' | 'added' | 'deleted'
+  from?: string
+  to?: string
+  kind: 'change' | 'comment' | 'decision'
+  vendor?: boolean
 }
 
 /** A vendor's location, used by manpower planning to group vendors a PIC can cover in one trip. */
@@ -1193,6 +1352,11 @@ export interface NgRound {
 }
 
 export interface ActivityEntry {
+  /**
+   * A new row the filler must fill started while the filler was still working (e.g. their own NG PPVT started the
+   * Re-PPVT): their Submit then returns the form to them with this comment.
+   */
+  pendingSendBack?: string
   id: string // makeEntryId(templateRowId, partNo), e.g. 'entry-tpl-NP1-pp-1-PP-31100-M74LD0'
   templateRowId: string // TemplateRow.id (an activity can repeat under several milestones)
   activityId: string // denormalised: always equals the template row's activityId
@@ -1327,6 +1491,8 @@ export interface GlobalFilters {
    */
   status?: 'All' | string
   ryg?: 'All' | string
+  /** Leave out "Deviation pending" (deviations are MSIL-only; the vendor's views set this). */
+  hideDeviations?: boolean
   department?: 'All' | string
   activityId?: 'All' | string
   /**

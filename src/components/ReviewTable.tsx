@@ -6,10 +6,11 @@
  *   - Each persona sees the columns that are visible to them (engine/rowReview.columnVisible).
  *   - A reviewer picks a decision per row; nothing moves until they press "Submit decisions" in the drawer footer.
  */
-import { Fragment, useMemo } from 'react'
+import { Fragment, useMemo, useState, type ReactNode } from 'react'
 import { showDate } from './showDate'
-import type { FieldDefinition, TableColumn } from '../domain'
-import { cellEditable, columnStage, columnVisible, isRequired, matches, rowStage, type Row, type RowRule } from '../engine/rowReview'
+import { LatestFirst } from './LatestFirst'
+import type { FieldDefinition, RowLogEntry, TableColumn } from '../domain'
+import { canAddReviewRows, canSendRow, cellEditable, cellOwner, columnStage, columnVisible, isRequired, isRowHeld, matches, outsideLog, rowLog, rowStage, type Row, type RowRule } from '../engine/rowReview'
 
 export function usesTableRules(field: FieldDefinition): boolean {
   return !!field.rowReview
@@ -29,18 +30,42 @@ interface Props {
   rowRule?: RowRule
   /** Rows counted from another table (e.g. one row per disagreed point): add one more row to a group (raises its count). */
   onAddToGroup?: (groupName: string) => void
+  /** derivedRows.rowsDeletable: the filler deletes one generated row (its count goes down by one). */
+  onDeleteRow?: (rowIndex: number) => string | undefined
+  /** A new row with the cells the system fills (who added it, the current round …). */
+  newRow?: () => Row
+  /** Shown under each group (FieldDefinition.groupRowsBy), e.g. that round's re-inspection. */
+  afterGroup?: (groupValue: string) => ReactNode
+  /** Only the rows of this group (e.g. one round inside its card); no group banner. */
+  onlyGroup?: string
+  /** No "+ Add" here (e.g. an earlier round's card). */
+  hideAdd?: boolean
+  /** RowReview.sendEachRow: send this one row to its first reviewer now ("Send to MSIL"). */
+  onSendRow?: (rowIndex: number) => void
+}
+
+/** Chip colours of FieldDefinition.rowStatus tones. */
+export const TONE_CLASS: Record<string, string> = {
+  neutral: 'bg-slate-100 text-slate-700',
+  accent: 'bg-blue-50 text-blue-700',
+  success: 'bg-emerald-50 text-emerald-700',
+  warning: 'bg-amber-50 text-amber-800',
+  danger: 'bg-rose-50 text-rose-700'
 }
 
 const PILL = 'inline-block px-2 py-0.5 rounded text-[11px] font-semibold'
 const INPUT = 'w-full h-8 text-xs px-2.5 rounded border border-slate-300 bg-white focus:ring-1 focus:ring-blue-500'
 const DASH = <span className="text-slate-400 font-mono">—</span>
 
-export function ReviewTable({ field, value, onChange, disabled, currentPersona = 'PIC', entryState, readOnly, rowRule, onAddToGroup }: Props) {
+export function ReviewTable({ field, value, onChange, disabled, currentPersona = 'PIC', entryState, readOnly, rowRule, onAddToGroup, onDeleteRow, newRow, afterGroup, onlyGroup, hideAdd, onSendRow }: Props) {
   const persona = currentPersona
   const rows: Row[] = Array.isArray(value) ? value : []
   const rv = field.rowReview
   const cols = field.columns ?? []
-  const groupColumn = field.derivedRows?.from === 'count' ? field.derivedRows.targetLabelColumn : undefined
+  const groupColumn = field.groupRowsBy ?? (field.derivedRows?.from === 'count' ? field.derivedRows.targetLabelColumn : undefined)
+  const groupLabel = field.groupRowsBy ? cols.find((c) => c.key === field.groupRowsBy)?.label ?? '' : ''
+  // Who added a row (a column the system fills with the author): only they may remove it before it is submitted.
+  const authorCol = cols.find((c) => c.autoFill?.from === 'author')?.key
   const noun = field.rowNoun ?? 'row'
   const locked = !!disabled || !!readOnly
 
@@ -50,11 +75,20 @@ export function ReviewTable({ field, value, onChange, disabled, currentPersona =
   const ownsEntryColumn = !!rv && cols.some((c) => columnStage(rv, c.key) < 0 && (c.enteredBy ?? field.enteredBy) === persona)
   // Counted rows: the entry-column owner adds one more row to a group (its count goes up by one).
   const canAddToGroup = !locked && !!onAddToGroup && ownsEntryColumn && (entryState === undefined || entryState === 'Draft' || entryState === 'Sent back')
-  // MSIL roles see each row's decision trail (every round of the loop); the Vendor sees only what was sent back to them.
-  const showTrail = !!rv && persona !== 'Vendor' && rows.some((r) => Array.isArray(r._log) && r._log.length > 0)
-  const canAddRows = !locked && !field.derivedRows && !!onChange && ownsEntryColumn && (entryState === undefined || entryState === 'Draft' || entryState === 'Sent back') && (!field.maxRows || rows.length < field.maxRows) && (!field.addRowsBy || field.addRowsBy.includes(persona as never))
-  const canRemoveRow = (r: Row) => canAddRows && rowStage(r, rv!) < 0 && !(Array.isArray(r._log) && r._log.length > 0)
-  const addRow = () => onChange?.([...rows, {}])
+  const [deleted, setDeleted] = useState<string | null>(null)
+  const canDeleteRows = !locked && !!onDeleteRow && field.derivedRows?.from === 'count' && !!field.derivedRows.rowsDeletable && ownsEntryColumn && (entryState === undefined || entryState === 'Draft' || entryState === 'Sent back')
+  // An outside role (RowReview.outsideView, e.g. the Vendor) sees no acceptance and every reviewer under one name.
+  const outside = !!rv?.outsideView?.roles.includes(persona as never)
+  // The row history: MSIL roles see every entry; an outside role sees its own entries and what was sent back to it.
+  const trailOf = (r: Row): (RowLogEntry | string)[] => (!rv ? [] : outside ? outsideLog(rv, r, persona) ?? [] : rowLog(r))
+  const showTrail = !!rv && (persona !== 'Vendor' || outside) && rows.some((r) => trailOf(r).length > 0)
+  // Who a row sent on its own goes to, by the name the filler knows them by.
+  const sendTo = (rv && (outside ? rv.outsideView?.reviewersAs : undefined)) ?? rv?.stages[0]?.role ?? ''
+  /** "Whole set": a row that reached this stage waits while an earlier stage still has rows. */
+  const held = (r: Row) => !!rv && isRowHeld(rv, rows, r)
+  const canAddRows = !hideAdd && !locked && !field.derivedRows && !!onChange && (field.addRowsBy ? canAddReviewRows(field, persona, entryState) : ownsEntryColumn && (entryState === undefined || entryState === 'Draft' || entryState === 'Sent back')) && (!field.maxRows || rows.length < field.maxRows)
+  const canRemoveRow = (r: Row) => canAddRows && rowStage(r, rv!) < 0 && !(Array.isArray(r._log) && r._log.length > 0) && (!authorCol || !r[authorCol] || r[authorCol] === persona)
+  const addRow = () => onChange?.([...rows, newRow ? newRow() : {}])
   const removeRow = (i: number) => onChange?.(rows.filter((_, idx) => idx !== i))
   const setRowCell = (rowIndex: number, key: string, v: any) => {
     if (!onChange || locked) return
@@ -75,12 +109,15 @@ export function ReviewTable({ field, value, onChange, disabled, currentPersona =
     const idx = rv ? rv.stages.findIndex((s) => s.role === persona) : -1
     return rows
       .map((row, index) => ({ row, index }))
+      .filter(({ row }) => onlyGroup === undefined || !groupColumn || String(row[groupColumn] ?? '').trim() === onlyGroup)
       .filter(({ row }) => {
         if (!rv || idx <= 0) return true // the Vendor, Admin and the first stage see every row
         const s = rowStage(row, rv)
-        return s === idx || (s > idx && String(row[rv.stages[idx].decisionColumn] ?? '') !== '')
+        // A later stage sent it back past this one (e.g. the DPM to the PIC): this reviewer still sees it, with the note.
+        const laterSentBack = s >= 0 && s < idx && !!row._note && rv.stages.findIndex((st) => st.role === row._note.by) > idx
+        return s === idx || laterSentBack || (s > idx && String(row[rv.stages[idx].decisionColumn] ?? '') !== '')
       })
-  }, [rows, rv, persona])
+  }, [rows, rv, persona, onlyGroup, groupColumn])
 
   // Columns for this persona: those visible on some row, plus the columns of the stage they decide at while rows await them.
   const shown: TableColumn[] = useMemo(() => {
@@ -104,17 +141,66 @@ export function ReviewTable({ field, value, onChange, disabled, currentPersona =
     return Array.from(map.entries())
   }, [visibleItems, groupColumn])
 
-  const colSpan = shown.length + 1 + (canAddRows ? 1 : 0) + (showTrail ? 1 : 0)
+  // The reviewer decides every row awaiting them at once: "✓ all" / "✕ all" in the decision column's header.
+  const bulkFor = (c: TableColumn) => {
+    const si = rv ? columnStage(rv, c.key) : -1
+    const st = si >= 0 ? rv!.stages[si] : undefined
+    if (!st || st.decisionColumn !== c.key || locked || !onChange) return null
+    const mine = visibleItems.filter(({ row }) => rowStage(row, rv!) === si && st.role === persona && !held(row))
+    if (mine.length < 2) return null
+    const setAll = (o: string) => onChange(rows.map((r, i) => (mine.some((m) => m.index === i) ? { ...r, [c.key]: o } : r)))
+    const all = (o: string) => mine.every(({ row }) => row[c.key] === o)
+    return (
+      <span className="mt-1 flex gap-1 whitespace-nowrap font-normal" role="group" aria-label={`${c.label} for every row`}>
+        <button type="button" onClick={() => setAll(st.acceptValue)} aria-label={`${st.acceptValue} all`} title={`${st.acceptValue} all`} aria-pressed={all(st.acceptValue)} className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${all(st.acceptValue) ? 'border-emerald-600 bg-emerald-600 text-white' : 'border-slate-300 bg-white text-emerald-700 hover:border-emerald-500'}`}>✓ all</button>
+        <button type="button" onClick={() => setAll(st.rejectValue)} aria-label={`${st.rejectValue} all`} title={`${st.rejectValue} all`} aria-pressed={all(st.rejectValue)} className={`rounded-full border px-2 py-0.5 text-[11px] font-semibold ${all(st.rejectValue) ? 'border-rose-600 bg-rose-600 text-white' : 'border-slate-300 bg-white text-rose-700 hover:border-rose-500'}`}>✕ all</button>
+      </span>
+    )
+  }
+
+  const colSpan = shown.length + 1 + (canAddRows || canDeleteRows ? 1 : 0) + (showTrail ? 1 : 0)
 
   function renderCell(c: TableColumn, r: Row, i: number) {
     const si = rv ? columnStage(rv, c.key) : -1
     const st = si >= 0 ? rv!.stages[si] : undefined
     const isDecision = !!st && st.decisionColumn === c.key
-    const editable = !locked && columnVisible(field, c, r, persona, rowRule) && cellEditable(field, c, r, persona, entryState, rowRule)
+    const editable = !locked && !(si >= 0 && si === rowStage(r, rv!) && held(r)) && columnVisible(field, c, r, persona, rowRule) && cellEditable(field, c, r, persona, entryState, rowRule)
     const v = r[c.key]
     const empty = v === undefined || v === null || v === ''
     if (!editable && !columnVisible(field, c, r, persona, rowRule)) return DASH
+    // The row's status (FieldDefinition.rowStatus) as a coloured chip.
+    if (field.rowStatus?.column === c.key && !empty) {
+      return <span className={`${PILL} ${TONE_CLASS[field.rowStatus.tones?.[String(v)] ?? 'neutral']}`} data-testid="row-status">{String(v)}</span>
+    }
+    // Locked by its row rule until something else is entered (e.g. the earlier dates): its owner is told what.
+    if (!editable && empty && !locked && c.lockMessage && c.lockRule && rowRule?.(c.lockRule, r) && cellOwner(field, c, r) === persona) {
+      return <span className="text-[11px] italic text-amber-700" data-testid="cell-lock-note">{c.lockMessage}</span>
+    }
 
+    // Accept / Reject as two compact toggles: ✓ and ✕.
+    if (editable && isDecision && c.options?.length === 2 && c.options.includes(st!.acceptValue) && c.options.includes(st!.rejectValue)) {
+      return (
+        <div className="inline-flex gap-1" role="group" aria-label={c.label}>
+          {[st!.acceptValue, st!.rejectValue].map((o) => {
+            const on = v === o
+            const yes = o === st!.acceptValue
+            return (
+              <button
+                key={o}
+                type="button"
+                onClick={() => setRowCell(i, c.key, on ? '' : o)}
+                aria-label={o}
+                aria-pressed={on}
+                title={o}
+                className={`h-7 w-7 rounded-full border text-sm font-semibold leading-none transition-colors ${on ? (yes ? 'border-emerald-600 bg-emerald-600 text-white' : 'border-rose-600 bg-rose-600 text-white') : yes ? 'border-slate-300 bg-white text-emerald-700 hover:border-emerald-500' : 'border-slate-300 bg-white text-rose-700 hover:border-rose-500'}`}
+              >
+                {yes ? '✓' : '✕'}
+              </button>
+            )
+          })}
+        </div>
+      )
+    }
     if (editable && isDecision && c.options?.length) {
       return (
         <div className="inline-flex rounded-md p-0.5 bg-slate-100 border border-slate-200" role="group" aria-label={c.label}>
@@ -151,11 +237,15 @@ export function ReviewTable({ field, value, onChange, disabled, currentPersona =
         />
       )
     }
+    // An outside role never sees an acceptance: only "Sent back" shows.
+    if (isDecision && outside && !(rowStage(r, rv!) < 0 && r._note)) return DASH
     if (isDecision && !empty) {
       const s = rowStage(r, rv!)
       if (s >= rv!.stages.length && st!.role === 'DPM') {
         return <span className={`${PILL} ${r._outcome === 'Rejected' ? 'bg-rose-100 text-rose-800' : 'bg-emerald-100 text-emerald-800'}`}>{r._outcome === 'Rejected' ? 'Closed – Rejected' : 'Closed – Accepted'}</span>
       }
+      // A decided row: ✓ / ✕ (the word is kept for screen readers and hover).
+      if (c.options?.length === 2) return <span title={String(v)} aria-label={String(v)} className={`inline-flex h-6 w-6 items-center justify-center rounded-full text-xs font-semibold ${v === st!.acceptValue ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'}`}>{v === st!.acceptValue ? '✓' : '✕'}</span>
       return <span className={`${PILL} ${v === st!.acceptValue ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'}`}>{String(v)}</span>
     }
     if (isDecision) {
@@ -165,7 +255,7 @@ export function ReviewTable({ field, value, onChange, disabled, currentPersona =
       }
       // Only a row that was actually returned shows "Sent back" (a new row with the Vendor is just being filled).
       if (s < 0 && r._note && (r._note.by === st!.role || persona === 'Vendor')) return <span className={`${PILL} bg-amber-100 text-amber-800`}>Sent back</span>
-      if (s === si && persona !== 'Vendor') return <span className={`${PILL} bg-slate-100 text-slate-500`}>Pending</span>
+      if (s === si && persona !== 'Vendor') return held(r) ? <span className={`${PILL} bg-slate-100 text-slate-500`} title={`Waits until every ${noun} has passed the earlier stages`}>Queued</span> : <span className={`${PILL} bg-slate-100 text-slate-500`}>Pending</span>
       return DASH
     }
     if (empty) return DASH
@@ -182,19 +272,22 @@ export function ReviewTable({ field, value, onChange, disabled, currentPersona =
             <tr className="bg-[var(--color-surface)] text-[var(--color-muted)] font-medium border-b border-[var(--color-border)]">
               <th className="px-2.5 py-2 text-center w-12">Sl</th>
               {shown.map((c) => (
-                <th key={c.key} className={`px-3 py-2 text-left ${c.type === 'longText' ? 'min-w-[200px]' : 'min-w-[120px]'}`}>{c.label}</th>
+                <th key={c.key} className={`px-3 py-2 text-left ${c.type === 'longText' ? 'min-w-[160px]' : 'min-w-[96px]'}`}>
+                  {c.label}
+                  {bulkFor(c)}
+                </th>
               ))}
               {showTrail && <th className="px-3 py-2 text-left min-w-[180px]">History</th>}
-              {canAddRows && <th className="w-8" aria-label="Remove row" />}
+              {(canAddRows || canDeleteRows) && <th className="w-8" aria-label="Remove row" />}
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--color-border)]">
             {groups.map(([groupName, items]) => (
               <Fragment key={groupName || 'all'}>
-                {groupColumn && (
+                {groupColumn && onlyGroup === undefined && (
                   <tr className="bg-slate-100/90 text-slate-800 font-semibold border-y border-[var(--color-border)]">
                     <td colSpan={colSpan} className="px-3.5 py-1.5 text-xs font-semibold text-slate-900">
-                      {groupName} – {items.length} {items.length === 1 ? noun : `${noun}s`}
+                      {groupLabel ? `${groupLabel} ${groupName}` : groupName} – {items.length} {items.length === 1 ? noun : `${noun}s`}
                       {canAddToGroup && (
                         <button type="button" onClick={() => onAddToGroup!(groupName)} className="ml-3 text-[11px] font-semibold text-[var(--color-accent)] hover:underline" aria-label={`Add ${noun} to ${groupName}`}>
                           + Add {noun}
@@ -215,15 +308,25 @@ export function ReviewTable({ field, value, onChange, disabled, currentPersona =
                           {ci === 0 && noteForReviewer && (
                             <div className="mt-1 text-[11px] text-amber-700">Returned by {r._note.by}: {r._note.text}</div>
                           )}
+                          {ci === 0 && !locked && onSendRow && canSendRow(field, r, persona, entryState, rowRule) && (
+                            // Done with this one: it goes to its reviewer now, the rest stays with the filler.
+                            <button type="button" onClick={() => onSendRow(i)} className="mt-1.5 block whitespace-nowrap rounded border border-[var(--color-primary)] px-2 py-0.5 text-[11px] font-medium text-[var(--color-primary)] hover:bg-blue-50" data-testid="send-row" aria-label={`Send ${noun} ${r.point_no ?? r._sl ?? i + 1} to ${sendTo}`}>
+                              Send to {sendTo}
+                            </button>
+                          )}
                         </td>
                       ))}
                       {showTrail && (
                         <td className="px-3 py-2 align-top">
-                          {Array.isArray(r._log) && r._log.length > 0 ? (
-                            <ol className="space-y-0.5 text-[11px] text-slate-600" data-testid="row-trail">
-                              {r._log.map((l: string, k: number) => <li key={k}><span className="font-mono text-slate-400">{k + 1}.</span> {l}</li>)}
-                            </ol>
+                          {trailOf(r).length > 0 ? (
+                            // Latest change first; the earlier to and fro behind "+ n more".
+                            <LatestFirst items={trailOf(r)} className="space-y-1 text-[11px] text-slate-600" testId="row-trail" render={(l) => (typeof l === 'string' ? l : <TrailEntry e={l} />)} />
                           ) : DASH}
+                        </td>
+                      )}
+                      {canDeleteRows && !canAddRows && (
+                        <td className="px-2 py-2 text-center">
+                          <button type="button" onClick={() => setDeleted(onDeleteRow!(i) ?? null)} className="text-[var(--color-destructive)] hover:underline text-xs" title={`Delete this ${noun} (its count goes down by one)`} aria-label={`Delete ${noun} ${r._sl || i + 1}`}>✕</button>
                         </td>
                       )}
                       {canAddRows && (
@@ -236,6 +339,11 @@ export function ReviewTable({ field, value, onChange, disabled, currentPersona =
                     </tr>
                   )
                 })}
+                {afterGroup && groupName && (
+                  <tr className="bg-white">
+                    <td colSpan={colSpan} className="px-3 py-3 border-t border-[var(--color-border)]">{afterGroup(groupName)}</td>
+                  </tr>
+                )}
               </Fragment>
             ))}
             {visibleItems.length === 0 && (
@@ -246,11 +354,28 @@ export function ReviewTable({ field, value, onChange, disabled, currentPersona =
           </tbody>
         </table>
       </div>
+      {deleted && (
+        <div role="status" className="border-t border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">{deleted}</div>
+      )}
       {canAddRows && (
         <div className="border-t border-[var(--color-border)] px-3 py-2">
           <button type="button" onClick={addRow} className="text-xs font-medium text-[var(--color-primary)] hover:underline">+ Add {noun}</button>
         </div>
       )}
+    </div>
+  )
+}
+
+/** One history entry: date and time, who, what (with the comment), and the cells that changed. */
+function TrailEntry({ e }: { e: RowLogEntry }) {
+  const when = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(e.at) ? `${showDate(e.at.slice(0, 10))}, ${new Date(e.at).toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}` : e.at
+  return (
+    <div>
+      <span className="text-slate-400">{when}</span> · <span className="font-semibold text-slate-700">{e.by}</span> · {e.action}
+      {e.text && <span> – “{e.text}”</span>}
+      {e.changes?.map((c, i) => (
+        <div key={i} className="pl-2 text-slate-500">{c.column}: <span className="line-through">{c.from}</span> → {c.to}</div>
+      ))}
     </div>
   )
 }

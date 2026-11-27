@@ -11,18 +11,21 @@ const inputCls = 'h-9 w-full rounded-lg border border-[var(--color-border)] bg-[
 const SOURCE_TAG: Record<string, string> = { Enovia: 'bg-sky-100 text-sky-800', SAP: 'bg-indigo-100 text-indigo-800' }
 /** Typed in by hand; Trial Status, Created and Changed fields are stamped by the system. */
 const FORM_FIELDS = INTAKE_FIELDS.filter((f) => !f.system)
+/** The intake field that holds a part property (part number, model, PIC …). */
+const keyOf = (core: NonNullable<IntakeField['core']>) => INTAKE_FIELDS.find((f) => f.core === core)?.key ?? ''
 
 /** Form for adding a part by hand when SAP / ENOVIA has no number yet. Every intake field is offered. */
 export function ManualPartDialog({ onClose, sections }: { onClose: () => void; sections: string[] }) {
   const { parts, models, picAssignments, addManualPart } = useQAStore()
   const { currentPersona } = usePersonaStore()
   const lockedSection = getPersonaScope(currentPersona).section
-  const [vals, setVals] = useState<Record<string, string>>({ section_name: lockedSection ?? sections[0] ?? '' })
+  const [vals, setVals] = useState<Record<string, string>>({ [keyOf('section')]: lockedSection ?? sections[0] ?? '' })
   const [type, setType] = useState<'NewPart' | 'ECN'>('NewPart')
   const [tried, setTried] = useState(false)
   const set = (k: string, v: string) => setVals((p) => ({ ...p, [k]: v }))
   const knownPics = useMemo(() => Array.from(new Set([...parts.map((p) => p.pic), ...picAssignments.map((a) => a.pic)].filter(Boolean))).sort(), [parts, picAssignments])
-  const partNo = (vals.part_number ?? '').trim()
+  const core = (c: NonNullable<IntakeField['core']>) => (vals[keyOf(c)] ?? '').trim()
+  const partNo = core('partNo')
   const dup = !!partNo && parts.some((p) => p.partNo === partNo)
   const missing = FORM_FIELDS.filter((f) => f.required && !(vals[f.key] ?? '').trim())
   const valid = missing.length === 0 && !dup
@@ -35,18 +38,17 @@ export function ManualPartDialog({ onClose, sections }: { onClose: () => void; s
     const attrs: Record<string, string> = {}
     for (const f of FORM_FIELDS) if (!f.core && (vals[f.key] ?? '').trim()) attrs[f.key] = vals[f.key].trim()
     // Stamped by the system so the creation can be traced in the log.
-    attrs.created_by = actorLabel(currentPersona)
-    attrs.created_on = iso.slice(0, 10)
-    attrs.created_at = iso.slice(11, 16)
+    const stamp = { createdBy: actorLabel(currentPersona), createdOn: iso.slice(0, 10), createdAt: iso.slice(11, 16) } as Record<string, string>
+    for (const f of INTAKE_FIELDS) if (f.auto && f.auto in stamp) attrs[f.key] = stamp[f.auto]
     const part: Omit<PartRecord, 'origin' | 'supersededBy' | 'supersedes' | 'createdBy' | 'createdAt'> = {
       partNo,
-      partName: (vals.part_name ?? '').trim(),
-      model: (vals.model ?? '').trim(),
-      vendorCode: (vals.vendor_no ?? '').trim() || '—',
-      vendorName: (vals.vendor_name ?? '').trim(),
-      department: (vals.qa_dept ?? '').trim() || 'Other',
-      section: vals.section_name,
-      pic: (vals.qa_pic_name ?? '').trim(),
+      partName: core('partName'),
+      model: core('model'),
+      vendorCode: core('vendorCode') || '—',
+      vendorName: core('vendorName'),
+      department: core('department') || 'Other',
+      section: core('section'),
+      pic: core('pic'),
       type,
       attrs
     }
@@ -59,14 +61,14 @@ export function ManualPartDialog({ onClose, sections }: { onClose: () => void; s
     const v = vals[f.key] ?? ''
     const bad = tried && f.required && !v.trim()
     const cls = `${inputCls} ${bad ? 'border-red-400' : ''}`
-    if (f.key === 'model')
+    if (f.core === 'model')
       return (
         <select id={id} value={v} onChange={(e) => set(f.key, e.target.value)} className={cls}>
           <option value="">— select —</option>
           {models.map((m) => <option key={m.name} value={m.name}>{m.name}</option>)}
         </select>
       )
-    if (f.key === 'section_name')
+    if (f.core === 'section')
       return (
         <select id={id} value={v} onChange={(e) => set(f.key, e.target.value)} className={cls} disabled={!!lockedSection} title={lockedSection ? 'You add parts to your own section' : undefined}>
           {(lockedSection ? [lockedSection] : sections).map((s) => <option key={s} value={s}>{s}</option>)}
@@ -79,7 +81,7 @@ export function ManualPartDialog({ onClose, sections }: { onClose: () => void; s
           {f.options.map((o) => <option key={o} value={o}>{o}</option>)}
         </select>
       )
-    if (f.key === 'qa_pic_name')
+    if (f.core === 'pic')
       return (
         <>
           <input id={id} list="mp-pics" value={v} onChange={(e) => set(f.key, e.target.value)} className={cls} />
@@ -120,7 +122,7 @@ export function ManualPartDialog({ onClose, sections }: { onClose: () => void; s
               <span className={`rounded px-1 py-px text-[9px] font-medium ${SOURCE_TAG[f.source] ?? 'bg-slate-100 text-slate-600'}`}>{f.source}</span>
             </span>
             <span className="mt-1 block">{control(f)}</span>
-            {f.key === 'part_number' && dup && <span className="mt-1 block text-[11px] text-red-600">A part with this number already exists.</span>}
+            {f.core === 'partNo' && dup && <span className="mt-1 block text-[11px] text-red-600">A part with this number already exists.</span>}
             {f.remarks && !f.options && <span className="mt-0.5 block text-[10px] font-normal text-[var(--color-muted)]">{f.remarks}</span>}
           </label>
         ))}

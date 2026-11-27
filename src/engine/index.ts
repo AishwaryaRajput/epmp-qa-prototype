@@ -1,6 +1,6 @@
 import { makeEntryId } from '../domain'
 import { subTypeMrdKey, deriveTechnicalCategory } from '../domain/timelineCatalog'
-import { applyCalcFields, evaluateFieldStates, RULE_TODAY } from './rules'
+import { applyCalcFields, cascadeRisk, deviationPending, deviationStage, evaluateFieldStates, raisedAnswers, RULE_TODAY, type CascadeRisk, type DeviationStage } from './rules'
 import type { RuleExtra } from './rules'
 export * from './rules'
 export * from './saveRules'
@@ -618,7 +618,7 @@ export function transitionEntry(
       })
     }
   } else if (action === 'Send back') {
-    if (entry.validationState === 'Submitted') {
+    if (entry.validationState === 'Submitted' || entry.validationState === 'Approved') {
       updatedEntry.validationState = 'Sent back'
       updatedEntry.currentStepIndex = 0
       updatedEntry.history.push({
@@ -905,6 +905,37 @@ export interface FilteredInstance {
   status: InstanceStatus
   /** True when the PIC marked this activity Not applicable for the part. */
   notApplicable: boolean
+  /** A date is beyond MRD and the PIC answered "Deviation raised" = No: the activity stays open as "Deviation pending". */
+  deviationPending?: boolean
+  /** Where a required deviation stands (to raise / approval pending / …); undefined when none is required. */
+  deviationStage?: DeviationStage
+  /** At risk from a cascading delay (its own late step, or an upstream activity's of the same part); not when approved. */
+  atRisk?: { days: number; from: string; activity: string }
+}
+
+/** "Deviation pending" for one entry (cheap check first: the "Deviation raised" answer is No). */
+export function entryDeviationPending(act: ActivityDefinition, entry: ActivityEntry | undefined, mrd: string | undefined, part: PartRecord, today: string): boolean {
+  const d = act.deviation
+  if (!d?.raisedField || !entry || entry.values?.[d.raisedField] !== raisedAnswers(d).no) return false
+  const extra: RuleExtra = { mrd, today, part: part as unknown as Record<string, any> }
+  return deviationPending(act, applyCalcFields(act, entry.values ?? {}, extra), extra)
+}
+
+/** Where the entry's required deviation stands (see rules.deviationStage). */
+export function entryDeviationStage(act: ActivityDefinition, entry: ActivityEntry | undefined, mrd: string | undefined, part: PartRecord, today: string): DeviationStage | undefined {
+  if (!act.deviation || !entry) return undefined
+  const extra: RuleExtra = { mrd, today, part: part as unknown as Record<string, any> }
+  return deviationStage(act, applyCalcFields(act, entry.values ?? {}, extra), extra)
+}
+
+/**
+ * How often the entry came back to its filler (every "Sent back" in its history, by a reviewer or by the system for a
+ * new round), with the latest send-back's comment. `flow` = the submission the entry is on (1 = first).
+ */
+export function entryReturns(entry: Pick<ActivityEntry, 'history'> | undefined): { returns: number; flow: number; lastComment?: string; lastAt?: string } {
+  const backs = (entry?.history ?? []).filter((h) => h.action === 'Sent back')
+  const last = backs[backs.length - 1]
+  return { returns: backs.length, flow: backs.length + 1, lastComment: last?.comment, lastAt: last?.timestamp }
 }
 
 /** True when the entry carries a Not-applicable marker. */
@@ -943,6 +974,22 @@ export function getFilteredData(
   currentDate: string = RULE_TODAY
 ): FilteredInstance[] {
   const result: FilteredInstance[] = []
+  // Cascading delays (ActivityDefinition.cascade): per part, the late upstream activities and what they push.
+  const risks = new Map<string, { days: number; from: string; activity: string }>()
+  const partByNo = new Map(parts.map((p) => [p.partNo, p]))
+  for (const act of activities.filter((a) => a.cascade?.steps.length)) {
+    for (const e of entries.filter((x) => x.activityId === act.id && !x.notApplicable)) {
+      const part = partByNo.get(e.partNo)
+      if (!part) continue
+      const r: CascadeRisk | undefined = cascadeRisk(act, applyCalcFields(act, e.values ?? {}, { part: part as unknown as Record<string, any>, today: currentDate }))
+      if (!r) continue
+      const info = { days: r.days, from: r.from, activity: act.name }
+      for (const id of [act.id, ...(act.cascade!.downstream ?? [])]) {
+        const k = `${e.partNo}|${id}`
+        if ((risks.get(k)?.days ?? 0) < r.days) risks.set(k, info)
+      }
+    }
+  }
 
   for (const row of templateRows) {
     const act = activities.find((a) => a.id === row.activityId)
@@ -998,7 +1045,10 @@ export function getFilteredData(
         // Not applicable takes precedence over Awaiting MRD and over the date-based RYG
         ryg: notApplicable ? 'NA' : calculateRYG(dates, entry && !entry.feedOnly ? entry.validationState : 'Draft', currentDate),
         status: entry && !entry.feedOnly ? entry.validationState : 'NotStarted',
-        notApplicable
+        notApplicable,
+        deviationPending: !notApplicable && !filters.hideDeviations && entryDeviationPending(act, entry, getMilestoneMrd(model, row.milestoneId), p, currentDate),
+        deviationStage: notApplicable || filters.hideDeviations ? undefined : entryDeviationStage(act, entry, getMilestoneMrd(model, row.milestoneId), p, currentDate),
+        atRisk: notApplicable || entry?.validationState === 'Approved' ? undefined : risks.get(`${p.partNo}|${act.id}`)
       }
       if (!matchesInstanceFilters(inst, filters)) continue
       result.push(inst)
@@ -1201,6 +1251,28 @@ export function aggregateWidgetData(
 
   if (widget.type === 'trend') {
     const monthlyGroups: Record<string, { label: string; Planned: number; Actual: number }> = {}
+    const bucket = (date: string) => {
+      const monthLabel = date.substring(0, 7)
+      if (!monthlyGroups[monthLabel]) {
+        const dateObj = parseDate(date)
+        monthlyGroups[monthLabel] = { label: isNaN(dateObj.getTime()) ? monthLabel : dateObj.toLocaleDateString('en-US', { month: 'short', year: 'numeric' }), Planned: 0, Actual: 0 }
+      }
+      return monthlyGroups[monthLabel]
+    }
+    // Plan vs actual on two date fields of the activity (e.g. OT planned date vs actual OT date): parts planned per
+    // month on the first, parts actually done per month on the second (client point 186).
+    const pf = widget.props?.plannedField as string | undefined
+    const af = widget.props?.actualField as string | undefined
+    if (pf && af) {
+      const isDate = (v: unknown) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}/.test(v)
+      for (const d of filteredData) {
+        if (d.notApplicable || !d.entry) continue
+        const v = applyCalcFields(d.activity, d.entry.values ?? {}, { mrd: getMilestoneMrd(d.model, d.row.milestoneId), part: d.part as unknown as Record<string, any> })
+        if (isDate(v[pf])) bucket(String(v[pf])).Planned++
+        if (isDate(v[af])) bucket(String(v[af])).Actual++
+      }
+      return Object.keys(monthlyGroups).sort().map((key) => monthlyGroups[key])
+    }
 
     for (const d of filteredData) {
       if (d.dates.status === 'awaitingMrd' || d.notApplicable) continue // No date, or not applicable: not on the timeline
@@ -1292,6 +1364,7 @@ export const STATUS_LABELS: Record<string, string> = {
   Submitted: 'Submitted',
   'Sent back': 'Sent back',
   Approved: 'Approved',
+  DeviationPending: 'Deviation pending',
   NA: 'Not applicable'
 }
 const STATUS_COLORS: Record<string, string> = {
@@ -1300,6 +1373,7 @@ const STATUS_COLORS: Record<string, string> = {
   Submitted: '#fb923c',
   'Sent back': '#f87171',
   Approved: '#4ade80',
+  DeviationPending: '#b45309',
   NA: '#94a3b8'
 }
 export const RYG_LABELS: Record<string, string> = {
@@ -1388,7 +1462,7 @@ function instanceValues(inst: FilteredInstance): Record<string, any> {
 
 /** The engine's group key for a status: 'NA' for Not applicable, else the entry state ('NotStarted' if no entry). */
 function statusKey(inst: FilteredInstance): string {
-  return inst.notApplicable ? 'NA' : inst.status
+  return inst.notApplicable ? 'NA' : inst.deviationPending ? 'DeviationPending' : inst.status
 }
 
 /** Percent bands shared by the accuracy gauge and the field filter, so a clicked band selects exactly its parts. */
@@ -1782,14 +1856,14 @@ export function computeCrossWidget(
     const isRyg = plot.kind === 'ryg'
     const order = isRyg
       ? ['Green', 'Yellow', 'Red', 'Grey', 'NA']
-      : ['NotStarted', 'Draft', 'Submitted', 'Sent back', 'Approved', 'NA']
+      : ['NotStarted', 'Draft', 'Submitted', 'Sent back', 'DeviationPending', 'Approved', 'NA']
     const colorsMap = isRyg ? RYG_COLORS : STATUS_COLORS
     const labels = isRyg ? RYG_LABELS : STATUS_LABELS
     const rows: CrossRow[] = points.map((p) => {
       const segments: Record<string, number> = {}
       for (const key of order) segments[key] = 0
       for (const inst of p.instances) {
-        const k = isRyg ? inst.ryg : inst.notApplicable ? 'NA' : inst.status
+        const k = isRyg ? inst.ryg : statusKey(inst)
         segments[k] = (segments[k] ?? 0) + 1
       }
       return { key: p.key, name: p.name, activityName: p.activityName, milestoneId: p.milestoneId, segments }
@@ -1996,22 +2070,24 @@ export function visitCoverage(
 // Upcoming (to-do, on time) · Completed (approved) · Delayed (overdue, not approved) · NG (sent back).
 // ---------------------------------------------------------------------------------------------------------------
 
-export type WorkBucket = 'Upcoming' | 'Completed' | 'Delayed' | 'NG'
+export type WorkBucket = 'Upcoming' | 'Completed' | 'Delayed' | 'NG' | 'Deviation pending'
 
-export const WORK_BUCKETS: WorkBucket[] = ['Upcoming', 'Completed', 'Delayed', 'NG']
+export const WORK_BUCKETS: WorkBucket[] = ['Upcoming', 'Completed', 'Delayed', 'NG', 'Deviation pending']
 
 export const WORK_BUCKET_COLORS: Record<WorkBucket, string> = {
   Upcoming: '#2153f5', // blue  — still to do, on time
   Completed: '#10b981', // green — approved
   Delayed: '#f59e0b', // amber — overdue, not done
-  NG: '#ef4444' // red   — sent back / not good, needs rework
+  NG: '#ef4444', // red   — sent back / not good, needs rework
+  'Deviation pending': '#b45309' // brown — beyond MRD, deviation not raised yet
 }
 
 export const WORK_BUCKET_DESC: Record<WorkBucket, string> = {
   Upcoming: 'On track and still to do',
   Completed: 'Approved',
   Delayed: 'Past due date, not yet approved',
-  NG: 'Sent back — needs rework'
+  NG: 'Sent back — needs rework',
+  'Deviation pending': 'Beyond MRD, E-Doc deviation not raised yet'
 }
 
 /**
@@ -2024,6 +2100,7 @@ export const WORK_BUCKET_DESC: Record<WorkBucket, string> = {
  */
 export function workBucket(inst: FilteredInstance): WorkBucket | null {
   if (inst.notApplicable) return null
+  if (inst.deviationPending) return 'Deviation pending'
   if (inst.status === 'Sent back') return 'NG'
   if (inst.status === 'Approved') return 'Completed'
   if (inst.ryg === 'Red') return 'Delayed'
@@ -2032,7 +2109,7 @@ export function workBucket(inst: FilteredInstance): WorkBucket | null {
 
 /** Totals per bucket across a set of instances. */
 export function bucketTotals(instances: FilteredInstance[]): Record<WorkBucket, number> {
-  const t: Record<WorkBucket, number> = { Upcoming: 0, Completed: 0, Delayed: 0, NG: 0 }
+  const t: Record<WorkBucket, number> = { Upcoming: 0, Completed: 0, Delayed: 0, NG: 0, 'Deviation pending': 0 }
   for (const i of instances) {
     const b = workBucket(i)
     if (b) t[b] += 1
@@ -2047,6 +2124,7 @@ export interface WorkspaceGroupRow {
   Completed: number
   Delayed: number
   NG: number
+  'Deviation pending': number
   total: number
 }
 
@@ -2067,7 +2145,7 @@ export function workspaceGroups(
     if (!b) continue
     const k = keyOf(i)
     let r = map.get(k)
-    if (!r) { r = { key: k, Upcoming: 0, Completed: 0, Delayed: 0, NG: 0, total: 0 }; map.set(k, r) }
+    if (!r) { r = { key: k, Upcoming: 0, Completed: 0, Delayed: 0, NG: 0, 'Deviation pending': 0, total: 0 }; map.set(k, r) }
     r[b] += 1
     r.total += 1
   }

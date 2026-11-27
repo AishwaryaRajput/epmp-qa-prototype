@@ -32,6 +32,7 @@ function normaliseStatus(v: string): string {
   if (k === 'draft') return 'Draft'
   if (k === 'submitted') return 'Submitted'
   if (k === 'approved') return 'Approved'
+  if (k === 'deviationpending') return 'DeviationPending'
   return v
 }
 

@@ -244,7 +244,7 @@ export function PartIntakePage({ embedded = false, actions }: { embedded?: boole
                     {DISPLAY_FIELDS.map((f) => {
                       const v = values[f.key]
                       return (
-                        <td key={f.key} className={`whitespace-nowrap border-b border-[var(--color-border)] px-3 py-2 ${f.key === 'part_number' ? 'font-medium text-[var(--color-text)]' : 'text-[#344054]'}`}>
+                        <td key={f.key} className={`whitespace-nowrap border-b border-[var(--color-border)] px-3 py-2 ${f.core === 'partNo' ? 'font-medium text-[var(--color-text)]' : 'text-[#344054]'}`}>
                           {v ? (f.type === 'date' ? fmtDate(v) : v) : <span className="text-[var(--color-muted)]">—</span>}
                         </td>
                       )

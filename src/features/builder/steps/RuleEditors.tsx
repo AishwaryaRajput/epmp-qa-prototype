@@ -56,6 +56,7 @@ const OPERAND_KINDS: { v: OperandKind; l: string }[] = [
   { v: 'const', l: 'Fixed value' },
   { v: 'today', l: 'Today' },
   { v: 'mrd', l: 'MRD' },
+  { v: 'latestDate', l: 'Latest date on the form' },
   { v: 'plannedStart', l: 'Planned start' },
   { v: 'plannedEnd', l: 'Planned end' },
   { v: 'param', l: 'Setting' },
@@ -298,6 +299,9 @@ export function FieldRulesEditor({ rules, onChange, env }: { rules: FieldRule[];
             </select>
             <button type="button" onClick={() => onChange(rules.filter((_, j) => j !== i))} className={delBtn}>remove rule</button>
           </div>
+          {r.action === 'makeReadOnly' && (
+            <input value={r.message ?? ''} onChange={(e) => onChange(rules.map((x, j) => (j === i ? { ...x, message: e.target.value || undefined } : x)))} placeholder="Message to the filler while locked (optional), e.g. Fill the Tool Trial dates first" aria-label="Message while read-only" className="w-full rounded border border-[var(--color-border)] px-2 py-1 text-[11px]" />
+          )}
         </div>
       ))}
       <button type="button" onClick={() => onChange([...rules, { when: { op: 'AND', items: [emptyCondition(env)] }, action: 'show' }])} className={linkBtn}>+ Add rule</button>
@@ -402,6 +406,7 @@ function AggregateEditor({ value, onChange, env }: { value: Aggregate; onChange:
           <option value="sum">total of the columns</option>
           <option value="count">number of rows</option>
           <option value="countBy">rows per value of a column</option>
+          <option value="max">latest date / largest number in a column</option>
         </select>
         <span>over</span>
       </span>
@@ -414,7 +419,7 @@ function AggregateEditor({ value, onChange, env }: { value: Aggregate; onChange:
           {value.fn !== 'count' && (
             <select value={s.column ?? ''} onChange={(e) => setSrc(i, { ...s, column: e.target.value || undefined })} className={sel} aria-label={`Column ${i + 1}`}>
               <option value="">— column —</option>
-              {colsOf(s.table).filter((c) => value.fn === 'countBy' || c.type === 'number').map((c) => <option key={c.key} value={c.key}>{c.label || c.key}</option>)}
+              {colsOf(s.table).filter((c) => value.fn === 'countBy' || c.type === 'number' || (value.fn === 'max' && c.type === 'date')).map((c) => <option key={c.key} value={c.key}>{c.label || c.key}</option>)}
             </select>
           )}
           <button type="button" onClick={() => onChange({ ...value, sources: value.sources.filter((_, j) => j !== i) })} className={delBtn}>remove</button>

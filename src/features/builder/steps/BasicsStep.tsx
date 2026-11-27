@@ -177,6 +177,31 @@ export function BasicsStep({ draft, onChange }: BasicsStepProps) {
       </div>
 
       <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-4 py-3">
+        <label className="mb-2 flex items-center gap-2 text-sm font-medium text-[var(--color-text)] cursor-pointer">
+          <input type="checkbox" className="h-4 w-4 rounded" checked={!!draft.outsideView} onChange={(e) => onChange({ outsideView: e.target.checked ? { roles: ['Vendor'], reviewersAs: 'MSIL' } : undefined })} />
+          The vendor sees every reviewer as
+          {draft.outsideView && <input value={draft.outsideView.reviewersAs} onChange={(e) => onChange({ outsideView: { ...draft.outsideView!, reviewersAs: e.target.value } })} className="w-20 rounded border border-[var(--color-border)] px-1.5 py-0.5 text-xs" aria-label="Reviewers shown to the vendor as" />}
+        </label>
+        <span className="block text-sm font-medium text-[var(--color-text)]">Alert when a date after the MRD is picked</span>
+        <div className="mt-1 flex flex-wrap gap-3">
+          {(['Vendor', 'PIC'] as const).map((r) => {
+            const roles = draft.mrdAlertRoles ?? ['Vendor']
+            return (
+              <label key={r} className="flex items-center gap-1.5 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={roles.includes(r)}
+                  onChange={(e) => onChange({ mrdAlertRoles: e.target.checked ? [...roles, r] : roles.filter((x) => x !== r) })}
+                  className="h-4 w-4 rounded"
+                />
+                {r}
+              </label>
+            )
+          })}
+        </div>
+      </div>
+
+      <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-4 py-3">
         <label className="flex items-center gap-3 cursor-pointer">
           <input
             type="checkbox"
@@ -207,6 +232,28 @@ export function BasicsStep({ draft, onChange }: BasicsStepProps) {
             </span>
           </span>
         </label>
+      </div>
+
+      <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-4 py-3">
+        <label className="flex items-start gap-3 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={!!draft.approveWhen}
+            onChange={(e) => onChange({ approveWhen: e.target.checked ? { op: 'AND', items: [] } : undefined })}
+            className="mt-0.5 h-4 w-4 rounded"
+            aria-label="Approve only when a condition holds"
+          />
+          <span>
+            <span className="block text-sm font-medium text-[var(--color-text)]">Approve only when a condition holds (e.g. the case is not open)</span>
+          </span>
+        </label>
+        {draft.approveWhen && (
+          <div className="mt-2 pl-7">
+            <ConditionEditor value={draft.approveWhen} onChange={(approveWhen) => onChange({ approveWhen })} env={{ fields: draft.fields, params: draft.parameters ?? [] }} />
+            <input value={draft.approveHint ?? ''} onChange={(e) => onChange({ approveHint: e.target.value || undefined })} placeholder="Hint to the approver while Approve is hidden (optional)" aria-label="Approve hint"
+              className="mt-2 w-full rounded border border-[var(--color-border)] px-2 py-1 text-xs" />
+          </div>
+        )}
       </div>
 
       <div className="rounded-lg border border-[var(--color-border)] bg-[var(--color-surface)] px-4 py-3">

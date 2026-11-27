@@ -413,6 +413,9 @@ export interface RiskPrediction {
   activityId: string
   activityName: string
   milestoneId: string
+  /** The template row (one activity can have several, e.g. per sub-type). */
+  templateRowId: string
+  subType?: string
   level: RiskLevel
   /** 0–100 score used for ranking. */
   score: number
@@ -501,7 +504,7 @@ export function predictRisk(ctx: Ctx, instanceRyg: { partNo: string; activityId:
 
     out.push({
       partNo: part.partNo, partName: part.partName, vendorName: part.vendorName,
-      activityId: act.id, activityName: act.name, milestoneId: row.milestoneId,
+      activityId: act.id, activityName: act.name, milestoneId: row.milestoneId, templateRowId: row.id, subType: row.subType,
       level, score: Math.min(100, score), confidence, reasons, outcome
     })
   }

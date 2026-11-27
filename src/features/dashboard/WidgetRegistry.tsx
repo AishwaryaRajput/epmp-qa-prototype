@@ -34,6 +34,8 @@ const STATUS_COLORS: Record<string, string> = {
   'Not Started': '#c6cdd9',
   'Sent Back': '#ef4444',
   'Not applicable': '#94a3b8',
+  DeviationPending: '#b45309',
+  'Deviation pending': '#b45309',
   NA: '#94a3b8'
 }
 
@@ -206,10 +208,11 @@ export function StackedBarWidget({ widget, data, onDrillDown }: WidgetProps) {
 
   const stackKeys = isRyg
     ? ['Green', 'Yellow', 'Red', 'Grey', 'NA']
-    : ['NotStarted', 'Draft', 'Submitted', 'Sent back', 'Approved', 'NA']
+    : ['NotStarted', 'Draft', 'Submitted', 'Sent back', 'DeviationPending', 'Approved', 'NA']
 
   const getLabel = (key: string) => {
     if (key === 'NotStarted') return 'Not Started'
+    if (key === 'DeviationPending') return 'Deviation pending'
     if (key === 'Sent back') return 'Sent Back'
     if (key === 'Grey') return 'Awaiting MRD'
     if (key === 'NA') return 'Not applicable'

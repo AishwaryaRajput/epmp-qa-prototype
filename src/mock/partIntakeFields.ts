@@ -18,11 +18,15 @@ export interface IntakeField {
   core?: 'model' | 'department' | 'pic' | 'partNo' | 'partName' | 'vendorCode' | 'vendorName' | 'section'
   /** Calculated or stamped by the system, so it is not typed when a part is added manually. */
   system?: boolean
+  /** What the system puts in a system field: the part's trial stage today, or who / when the part was created. */
+  auto?: 'trialStatus' | 'createdBy' | 'createdOn' | 'createdAt'
   type?: 'text' | 'date' | 'time'
   filter: boolean
   primary: boolean
   /** Required when a part is added manually. */
   required?: boolean
+  /** Part attribute shown with this field's value as an ID (e.g. the PIC's staff ID). */
+  idFrom?: string
 }
 
 export const INTAKE_FIELDS: IntakeField[] = [
@@ -31,8 +35,8 @@ export const INTAKE_FIELDS: IntakeField[] = [
   { key: 'part_category', label: 'Part Category', source: 'SAP', display: true, options: ['A', 'AR', 'A/AR', 'G', 'F'], filter: true, primary: true },
   { key: 'model_variant', label: 'Model Variant', source: 'Enovia', display: true, options: ['Domestic', 'Export', 'Domestic + Export'], remarks: 'Domestic, Export, Domestic + Export', filter: true, primary: true },
   { key: 'fuel_type', label: 'Fuel Type', source: 'Enovia', display: true, options: ['Petrol', 'CNG', 'Petrol+CNG'], remarks: 'Petrol, CNG, Petrol+CNG', filter: true, primary: true },
-  { key: 'qa_pic_name', label: 'QA PIC Name', source: 'SAP', display: true, core: 'pic', remarks: 'Filter shows Staff ID and Name together', filter: true, primary: true },
-  { key: 'trial_status', label: 'Trial Status', source: 'System (EPMP)', display: true, system: true, remarks: 'As per the current trial status', filter: false, primary: true },
+  { key: 'qa_pic_name', label: 'QA PIC Name', source: 'SAP', display: true, core: 'pic', idFrom: 'qa_pic_staff_id', remarks: 'Filter shows Staff ID and Name together', filter: true, primary: true },
+  { key: 'trial_status', label: 'Trial Status', source: 'System (EPMP)', display: true, system: true, auto: 'trialStatus', remarks: 'As per the current trial status', filter: false, primary: true },
   { key: 'part_number', label: 'Part Number', source: 'Enovia', display: true, core: 'partNo', filter: true, primary: false, required: true },
   { key: 'part_name', label: 'Part Name', source: 'Enovia', display: true, core: 'partName', filter: true, primary: false, required: true },
   { key: 'vendor_no', label: 'Vendor No', source: 'Enovia', display: true, core: 'vendorCode', filter: true, primary: false },
@@ -53,9 +57,9 @@ export const INTAKE_FIELDS: IntakeField[] = [
   { key: 'section_manager', label: 'Section Manager', source: 'SAP', display: true, filter: false, primary: false },
   { key: 'dpm_id', label: 'DPM ID', source: 'SAP', display: false, filter: false, primary: false },
   { key: 'dpm_name', label: 'DPM Name', source: 'SAP', display: false, filter: true, primary: false },
-  { key: 'created_by', label: 'Created By', source: 'SAP', display: true, system: true, remarks: 'For a dummy part this is required for the log', filter: false, primary: false },
-  { key: 'created_on', label: 'Created On', source: 'SAP', display: true, system: true, type: 'date', filter: false, primary: false },
-  { key: 'created_at', label: 'Created At', source: 'SAP', display: true, system: true, type: 'time', filter: false, primary: false },
+  { key: 'created_by', label: 'Created By', source: 'SAP', display: true, system: true, auto: 'createdBy', remarks: 'For a dummy part this is required for the log', filter: false, primary: false },
+  { key: 'created_on', label: 'Created On', source: 'SAP', display: true, system: true, auto: 'createdOn', type: 'date', filter: false, primary: false },
+  { key: 'created_at', label: 'Created At', source: 'SAP', display: true, system: true, auto: 'createdAt', type: 'time', filter: false, primary: false },
   { key: 'changed_by', label: 'Changed By', source: 'SAP', display: true, system: true, remarks: 'Merge / change / modify: staff who last did the action', filter: false, primary: false },
   { key: 'changed_on', label: 'Changed On', source: 'SAP', display: true, system: true, type: 'date', remarks: 'Date of last action', filter: false, primary: false },
   { key: 'changed_at', label: 'Changed At', source: 'SAP', display: true, system: true, type: 'time', remarks: 'Time of last action', filter: false, primary: false }
@@ -101,4 +105,10 @@ export function sampleIntakeAttrs(partNo: string, i: number): Record<string, str
     changed_on: `2026-10-${String(11 + (h % 4)).padStart(2, '0')}`,
     changed_at: `${String(9 + (h % 8)).padStart(2, '0')}:${String((h * 11) % 60).padStart(2, '0')}`
   }
+}
+
+/** The ID shown with a field holding a part property (e.g. the PIC's staff ID), if the part has one. */
+export const partIdFor = (core: NonNullable<IntakeField['core']>, attrs: Record<string, string> | undefined): string => {
+  const k = INTAKE_FIELDS.find((f) => f.core === core)?.idFrom
+  return (k && attrs?.[k]) || ''
 }

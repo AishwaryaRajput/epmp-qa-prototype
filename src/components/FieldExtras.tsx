@@ -1,9 +1,14 @@
 /** Extra read-only pieces used by FieldRenderer: a table row's history and the side-by-side comparison field. */
 import { showDate } from './showDate'
+import { LatestFirst } from './LatestFirst'
 import type { FieldRendererProps } from './FieldRenderer'
 import type { FieldDefinition } from '../domain'
 import type { RowRule } from '../engine/rowReview'
 import type { ReactNode } from 'react'
+import { createContext, useContext } from 'react'
+
+/** Who is looking, and how others' names show to them (ActivityDefinition.outsideView: the vendor sees "MSIL"). */
+export const OutsideViewContext = createContext<{ viewer?: string; othersAs?: string }>({})
 
 /** Same look as FieldRenderer's field label wrapper. */
 function FieldWrapper({ label, children }: { label: string; children: ReactNode }) {
@@ -17,12 +22,11 @@ function FieldWrapper({ label, children }: { label: string; children: ReactNode 
 
 /** A row's history (FieldDefinition.logRows): who changed which cells, when. */
 export function RowLog({ row }: { row: Record<string, any> }) {
-  const log: { at: string; by: string; cells: string[] }[] = Array.isArray(row?._log) ? row._log : []
+  const { viewer, othersAs } = useContext(OutsideViewContext)
+  const log: { at: string; by: string; cells: string[] }[] = (Array.isArray(row?._log) ? row._log : []).map((l: { at: string; by: string; cells: string[] }) => (othersAs && l.by !== viewer ? { ...l, by: othersAs } : l))
   if (!log.length) return <span className="text-[var(--color-muted)]">—</span>
   return (
-    <ul className="space-y-0.5 text-[10px] text-[var(--color-muted)]">
-      {log.map((l, i) => <li key={i}>{l.at.slice(0, 10)} · <strong>{l.by}</strong>: {l.cells.join(', ')}</li>)}
-    </ul>
+    <LatestFirst items={log} className="space-y-0.5 text-[10px] text-[var(--color-muted)]" render={(l) => <>{l.at.slice(0, 10)} · <strong>{l.by}</strong>: {l.cells.join(', ')}</>} />
   )
 }
 
@@ -92,6 +96,8 @@ interface FormRowsProps {
   colEditable?: (c: Col) => boolean
   setCell?: (i: number, key: string, v: any) => void
   removeRow?: (i: number) => void
+  /** Only this row (by index), e.g. one round inside its card: no "PPVT 2" heading of its own. */
+  onlyRow?: number
 }
 /** Rows before the latest are read-only history (FieldDefinition.lockEarlierRows). */
 const rowLocked = (field: FieldDefinition, i: number, n: number) => !!field.lockEarlierRows && i < n - 1
@@ -101,15 +107,16 @@ const rowLocked = (field: FieldDefinition, i: number, n: number) => !!field.lock
  * that apply to that row are shown (a column whose row rule does not hold is left out, not shown as "—"). Calculated
  * (System) columns read as values. Same aria-labels as the grid, so either layout is filled the same way.
  */
-export function FormRows({ field, rows, rowRule, colEditable, setCell, removeRow }: FormRowsProps) {
+export function FormRows({ field, rows, rowRule, colEditable, setCell, removeRow, onlyRow }: FormRowsProps) {
   const cols = field.columns ?? []
   const noun = field.rowNoun ? field.rowNoun[0].toUpperCase() + field.rowNoun.slice(1) : 'Row'
-  const many = field.maxRows !== 1 || rows.length > 1
+  const many = onlyRow === undefined && (field.maxRows !== 1 || rows.length > 1)
   const inputCls = 'w-full rounded-lg border border-[var(--color-border)] bg-white px-2.5 py-1.5 text-sm disabled:bg-[var(--color-surface)] disabled:text-[var(--color-text)]'
   if (rows.length === 0) return <p className="text-xs text-[var(--color-muted)]">Nothing entered yet.</p>
   return (
     <div className="space-y-3">
       {rows.map((r, i) => {
+        if (onlyRow !== undefined && i !== onlyRow) return null
         const shown = cols.filter((c) => !(c.showRule && rowRule && !rowRule(c.showRule, r)))
         const log: unknown[] = Array.isArray(r?._log) ? r._log : []
         return (
@@ -125,9 +132,12 @@ export function FormRows({ field, rows, rowRule, colEditable, setCell, removeRow
                 const label = `${field.label} · ${c.label} ${i + 1}`
                 const owner = c.enteredBy ?? field.enteredBy
                 const system = owner === 'System' || !!c.calc
-                const editable = !system && !!colEditable?.(c) && !!setCell && !rowLocked(field, i, rows.length)
+                // A cell's row lock (TableColumn.lockRule, e.g. the earlier dates are not in yet) keeps it read-only.
+                const cellLocked = !!c.lockRule && !!rowRule?.(c.lockRule, r)
+                const editable = !system && !!colEditable?.(c) && !!setCell && !rowLocked(field, i, rows.length) && !cellLocked
                 const required = c.required || (c.requiredRule && rowRule?.(c.requiredRule, r))
                 const v = r[c.key]
+                const lockNote = cellLocked && !system && !!colEditable?.(c) && (v === undefined || v === null || v === '') ? c.lockMessage : undefined
                 return (
                   <div key={c.key} className={c.type === 'longText' ? 'sm:col-span-2' : ''}>
                     <div className="mb-1 text-xs font-medium text-[var(--color-muted)]">
@@ -135,13 +145,15 @@ export function FormRows({ field, rows, rowRule, colEditable, setCell, removeRow
                     </div>
                     {system || !editable ? (
                       <div className={`min-h-[34px] rounded-lg px-2.5 py-1.5 text-sm ${system ? 'bg-[var(--color-surface)] font-medium' : 'bg-[var(--color-surface)]'} text-[var(--color-text)]`} aria-label={label}>
-                        {v === undefined || v === null || v === '' ? <span className="text-[var(--color-muted)]">—</span> : String(c.type === 'date' ? showDate(v) : v)}
+                        {lockNote ? <span className="text-[11px] italic text-amber-700" data-testid="cell-lock-note">{lockNote}</span> : v === undefined || v === null || v === '' ? <span className="text-[var(--color-muted)]">—</span> : String(c.type === 'date' ? showDate(v) : v)}
                       </div>
                     ) : c.type === 'dropdown' ? (
                       <select value={v ?? ''} aria-label={label} onChange={(e) => setCell!(i, c.key, e.target.value)} className={inputCls}>
                         <option value="">Select…</option>
                         {(c.options ?? []).map((o) => <option key={o} value={o}>{o}</option>)}
                       </select>
+                    ) : c.type === 'file' ? (
+                      <FileCell value={v} label={label} editable onPick={(n) => setCell!(i, c.key, n)} />
                     ) : c.type === 'longText' ? (
                       <textarea value={v ?? ''} aria-label={label} rows={2} onChange={(e) => setCell!(i, c.key, e.target.value)} className={inputCls} />
                     ) : (
@@ -161,6 +173,18 @@ export function FormRows({ field, rows, rowRule, colEditable, setCell, removeRow
         )
       })}
     </div>
+  )
+}
+
+/** A file cell: the attached file's name; the owner picks a file (the name is kept on the row). */
+export function FileCell({ value, label, editable, onPick }: { value: unknown; label: string; editable: boolean; onPick?: (name: string) => void }) {
+  const name = typeof value === 'string' ? value : ''
+  if (!editable) return <span className="text-xs text-[var(--color-text)]" aria-label={label}>{name || '—'}</span>
+  return (
+    <label className="flex cursor-pointer items-center gap-1.5 rounded border border-[var(--color-border)] bg-white px-1.5 py-1 text-xs hover:bg-[var(--color-surface)]">
+      <input type="file" className="sr-only" aria-label={label} onChange={(e) => { const f = e.target.files?.[0]; if (f) onPick?.(f.name) }} />
+      <span className={name ? 'text-[var(--color-text)]' : 'text-[var(--color-muted)]'}>{name || 'Attach file'}</span>
+    </label>
   )
 }
 

@@ -25,7 +25,7 @@ export function hasPartFilters(f: PartFilters): boolean {
 
 /** Read a filter field's value off a part (core column, derived PIC, or attrs bag). */
 function partFieldValue(part: PartRecord, field: IntakeField, picName: string): string {
-  if (field.key === 'qa_pic_name') return picName
+  if (field.core === 'pic') return picName
   if (field.core) {
     const map: Record<string, string> = {
       model: part.model, department: part.department, pic: part.pic,

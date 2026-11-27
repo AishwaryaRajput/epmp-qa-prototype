@@ -1,7 +1,7 @@
 import { useMemo } from 'react'
 import type { ActivityDefinition, ActivityEntry, DelayReason } from '../../domain'
 import { makeEntryId } from '../../domain'
-import { getFilteredData, isWorkableByVendor } from '../../engine'
+import { getFilteredData, getMilestoneMrd, isWorkableByVendor } from '../../engine'
 import type { FilteredInstance } from '../../engine'
 import { useQAStore } from '../../store/qaStore'
 import { usePersonaStore } from '../../store/personaStore'
@@ -69,7 +69,14 @@ export interface DelayItem {
   daysLate: number
   /** The PIC’s comment when the previous reason was sent back. */
   sentBackComment?: string
+  /** The milestone MRD. Past it, the reason asked is "Reason for beyond MRD" (MRD is the deciding date), not a delay. */
+  mrd?: string
 }
+
+/** Today is past the MRD: the reason is for going beyond MRD, not a delay. */
+export const isBeyondMrd = (i: Pick<DelayItem, 'mrd'>): boolean => !!i.mrd && DEMO_TODAY > i.mrd
+/** "Reason for beyond MRD" when every item is past its MRD, else "Reason for delay". */
+export const reasonTitle = (items: Pick<DelayItem, 'mrd'>[]): string => (items.length > 0 && items.every(isBeyondMrd) ? 'Reason for beyond MRD' : 'Reason for delay')
 
 export function delayItemFor(inst: FilteredInstance, reasons: DelayReason[]): DelayItem {
   const key = makeEntryId(inst.row.id, inst.part.partNo)
@@ -85,7 +92,8 @@ export function delayItemFor(inst: FilteredInstance, reasons: DelayReason[]): De
     milestoneId: inst.row.milestoneId,
     plannedEnd: end,
     daysLate: Math.max(1, daysBetween(end, DEMO_TODAY)),
-    sentBackComment: state === 'SentBack' ? latest?.decisionComment : undefined
+    sentBackComment: state === 'SentBack' ? latest?.decisionComment : undefined,
+    mrd: getMilestoneMrd(inst.model, inst.row.milestoneId)
   }
 }
 

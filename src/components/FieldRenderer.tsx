@@ -17,12 +17,12 @@ import { Icon as FbIcon } from './Icon'
  *   fieldRendererRegistry[fieldType].editor({ field, value, onChange, disabled })
  */
 
-import type { ReactElement } from 'react'
+import type { ReactElement, ReactNode } from 'react'
 import type { FieldDefinition } from '../domain'
 import { ReviewTable, usesTableRules } from './ReviewTable'
 import { normalizeReasonRemark } from '../engine/rules'
 import type { RowRule } from '../engine/rowReview'
-import { CellWarn, ComparisonView, FormRows, RowLog, TableHead } from './FieldExtras'
+import { CellWarn, ComparisonView, FileCell, FormRows, RowLog, TableHead } from './FieldExtras'
 import { columnVisible } from '../engine/rowReview'
 
 export interface FieldRendererProps {
@@ -43,6 +43,21 @@ export interface FieldRendererProps {
   rowRule?: RowRule
   /** Counted review tables: add a row to a group (raises the count it is derived from). */
   onAddToGroup?: (groupName: string) => void
+  /** derivedRows.rowsDeletable: delete one generated row (lowers its count). */
+  onDeleteRow?: (rowIndex: number) => string | undefined
+  /** RowReview.sendEachRow: send one row to its reviewer now. */
+  onSendRow?: (rowIndex: number) => void
+  /** Tables: a new row with the cells the system fills (TableColumn.autoFill). */
+  newRow?: () => Record<string, any>
+  /** Review tables grouped by a column: what to show under each group (e.g. that round's re-inspection). */
+  afterGroup?: (groupValue: string) => ReactNode
+  /** Tables: show only this row (by index), e.g. re-inspection n inside round n. */
+  onlyRow?: number
+  /** Grouped review tables: only this group's rows (e.g. one round in its card), and whether "+ Add" shows there. */
+  onlyGroup?: string
+  hideAdd?: boolean
+  /** The label is for screen readers only (e.g. a table inside a card that already names it). */
+  hideLabel?: boolean
 }
 
 export type FieldRendererFn = (props: FieldRendererProps) => ReactElement
@@ -61,10 +76,10 @@ function PreviewValue({ value, fallback = '—' }: { value: any; fallback?: stri
   return <span className="text-[var(--color-text)] text-sm">{display}</span>
 }
 
-function FieldWrapper({ label, children, className = '' }: { label: string; children: React.ReactNode; className?: string }) {
+function FieldWrapper({ label, children, className = '', hideLabel }: { label: string; children: React.ReactNode; className?: string; hideLabel?: boolean }) {
   return (
     <div className={`flex flex-col gap-0.5 ${className}`}>
-      <label className="text-xs font-medium text-[var(--color-muted)] uppercase tracking-wide">{label}</label>
+      <label className={hideLabel ? 'sr-only' : 'text-xs font-medium text-[var(--color-muted)] uppercase tracking-wide'}>{label}</label>
       <div>{children}</div>
     </div>
   )
@@ -383,12 +398,12 @@ export const fieldRendererRegistry: Record<string, FieldRendererEntry> = {
         </FieldWrapper>
       )
     },
-    editor: ({ field, value, onChange, disabled, currentPersona, entryState, onDecideRow, allValues, rowRule, onAddToGroup }) => {
+    editor: ({ field, value, onChange, disabled, currentPersona, entryState, onDecideRow, allValues, rowRule, onAddToGroup, onDeleteRow, onSendRow, newRow, afterGroup, onlyRow, onlyGroup, hideAdd, hideLabel }) => {
       if (field.pivotSummary) return <></>
       if (usesTableRules(field)) {
         return (
-          <FieldWrapper label={field.label}>
-            <ReviewTable field={field} value={value} onChange={onChange} disabled={disabled} currentPersona={currentPersona} entryState={entryState} onDecideRow={onDecideRow} allValues={allValues} rowRule={rowRule} onAddToGroup={onAddToGroup} />
+          <FieldWrapper label={field.label} hideLabel={hideLabel}>
+            <ReviewTable field={field} value={value} onChange={onChange} disabled={disabled} currentPersona={currentPersona} entryState={entryState} onDecideRow={onDecideRow} allValues={allValues} rowRule={rowRule} onAddToGroup={onAddToGroup} onDeleteRow={onDeleteRow} onSendRow={onSendRow} newRow={newRow} afterGroup={afterGroup} onlyGroup={onlyGroup} hideAdd={hideAdd} />
           </FieldWrapper>
         )
       }
@@ -408,12 +423,12 @@ export const fieldRendererRegistry: Record<string, FieldRendererEntry> = {
       // A single-row table (maxRows 1) shows its row ready to fill; no Add / Remove row.
       const ready = ownsRows ? Math.max(field.maxRows === 1 ? 1 : 0, field.minRows ?? 0) : 0
       const rows: Record<string, any>[] = stored.length < ready ? [...stored, ...Array.from({ length: ready - stored.length }, () => ({}))] : stored
-      const canAddRows = ownsRows && field.maxRows !== 1 && (!field.maxRows || rows.length < field.maxRows)
+      const canAddRows = onlyRow === undefined && ownsRows && field.maxRows !== 1 && (!field.maxRows || rows.length < field.maxRows)
       // Columns this role sees (hidden-from-Vendor, role lists); a column that applies to no row is left out.
       const cols = allCols.filter((c) => (rows.length ? rows : [{}]).some((r) => columnVisible(field, c, r, currentPersona ?? '', rowRule)))
 
       const update = (next: Record<string, any>[]) => onChange?.(next)
-      const addRow = () => update([...rows, Object.fromEntries(allCols.map((c) => [c.key, '']))])
+      const addRow = () => update([...rows, { ...Object.fromEntries(allCols.map((c) => [c.key, ''])), ...(newRow ? newRow() : {}) }])
       const removeRow = (i: number) => update(rows.filter((_, idx) => idx !== i))
       const setCell = (i: number, key: string, v: any) =>
         update(rows.map((r, idx) => (idx === i ? { ...r, [key]: v } : r)))
@@ -425,14 +440,14 @@ export const fieldRendererRegistry: Record<string, FieldRendererEntry> = {
       )
       if (field.layout === 'form') {
         return (
-          <FieldWrapper label={field.label}>
-            <FormRows field={field} rows={rows} rowRule={rowRule} colEditable={colEditable} setCell={setCell} removeRow={canAddRows && rows.length > Math.max(field.minRows ?? 0, 1) ? removeRow : undefined} />
+          <FieldWrapper label={field.label} hideLabel={hideLabel}>
+            <FormRows field={field} rows={rows} rowRule={rowRule} colEditable={colEditable} setCell={setCell} removeRow={canAddRows && rows.length > Math.max(field.minRows ?? 0, 1) ? removeRow : undefined} onlyRow={onlyRow} />
             {addButton}
           </FieldWrapper>
         )
       }
       return (
-        <FieldWrapper label={field.label}>
+        <FieldWrapper label={field.label} hideLabel={hideLabel}>
           <div className="overflow-x-auto rounded border border-[var(--color-border)]">
             <table className="w-full text-xs">
               <TableHead cols={cols} history={field.logRows} action />
@@ -440,16 +455,24 @@ export const fieldRendererRegistry: Record<string, FieldRendererEntry> = {
                 {rows.length === 0 && (
                   <tr><td colSpan={cols.length + 2} className="px-2 py-3 text-center text-[var(--color-muted)]">{field.derivedRows ? (field.derivedRows.from === 'sap' ? 'No rows yet. They come from SAP: use Fetch.' : field.derivedRows.from === 'count' ? 'No rows yet. One row appears for each item counted above.' : 'No rows. Rows come from the matching rows of the earlier activity.') : 'No rows yet.'}</td></tr>
                 )}
-                {rows.map((r, i) => (
+                {rows.map((r, i) => onlyRow !== undefined && i !== onlyRow ? null : (
                   <tr key={i} className="border-t border-[var(--color-border)]">
                     <td className="px-2 py-1 text-[var(--color-muted)] whitespace-nowrap">{r._sl ?? i + 1}</td>
                     {cols.map((c) => {
                       // Row rules: a cell whose "show on a row when" does not hold reads "—" and cannot be typed into.
                       if (c.showRule && rowRule && !rowRule(c.showRule, r)) return <td key={c.key} className="px-2 py-1 text-[var(--color-muted)]">—</td>
-                      const editable = colEditable(c) && !(field.lockEarlierRows && i < rows.length - 1)
+                      // A cell's row lock (TableColumn.lockRule, e.g. the earlier dates are not in yet): read-only, its owner told why.
+                      const cellLocked = !!c.lockRule && !!rowRule?.(c.lockRule, r)
+                      const editable = colEditable(c) && !(field.lockEarlierRows && i < rows.length - 1) && !cellLocked
+                      const blankCell = r[c.key] === undefined || r[c.key] === null || r[c.key] === ''
+                      if (cellLocked && c.lockMessage && blankCell && colEditable(c)) {
+                        return <td key={c.key} className="px-2 py-1"><span className="text-[11px] italic text-amber-700" data-testid="cell-lock-note">{c.lockMessage}</span></td>
+                      }
                       return (
                         <td key={c.key} className="px-1 py-1 max-md:min-w-[128px]">
-                          {c.type === 'dropdown' ? (
+                          {c.type === 'file' ? (
+                            <FileCell value={r[c.key]} label={`${field.label} · ${c.group ? `${c.group} ` : ''}${c.label} ${i + 1}`} editable={editable} onPick={(n) => setCell(i, c.key, n)} />
+                          ) : c.type === 'dropdown' ? (
                             <select
                               value={r[c.key] ?? ''}
                               aria-label={`${field.label} · ${c.group ? `${c.group} ` : ''}${c.label} ${i + 1}`}

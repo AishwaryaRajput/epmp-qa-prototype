@@ -6,7 +6,8 @@
  * PP01–PP05, PP10 and PP11 keep their hand-built configuration (./ppFieldConfig.ts) for derived tables, validation
  * rules, NG rounds and timeline templates; every other activity takes its fields straight from the sheet.
  */
-import type { ActivityDefinition, ApprovalFlow, FieldDefinition } from '../domain'
+import type { ActivityDefinition, ApprovalFlow, DeviationTrigger, FieldDefinition } from '../domain'
+import { AND, LATEST_DATE, MRD, filled, gt } from '../domain/ruleDsl'
 import { PP_FIELD_CONFIG } from './ppFieldConfig'
 import type { PpFieldSpec } from './ppFieldConfig'
 import { PP_CATALOGUE_META } from './ppCatalogueFields'
@@ -19,6 +20,37 @@ import { ACTIVITY_RULE_OVERLAY, DELAY_REASON_FIELD_KEYS, FIELD_CONFIG_OVERLAY, L
  * (Approved / Pending / Rejected) — for every activity, including those built straight from the field sheet.
  */
 export const DEVIATION_STATUS_OPTIONS = ['Approved', 'Pending', 'Rejected']
+/** "Deviation raised": Yes (E-Doc number needed), No (deviation pending, the activity stays open), Not applicable. */
+export const DEVIATION_RAISED_OPTIONS = ['Yes', 'No', 'Not applicable']
+const isRaisedField = (k: string) => /^deviation_raised/.test(k)
+/** The vendor sees every MSIL reviewer as "MSIL" (never PIC / SIC / DPM) and no acceptance. */
+export const MSIL_VIEW = { roles: ['Vendor' as const], reviewersAs: 'MSIL' }
+
+/**
+ * MRD is the deciding date: every activity without a deviation step of its own asks for one as soon as any date on its
+ * form is beyond MRD. It uses the activity's own "Deviation raised" / E-Doc / approval-status fields when the sheet
+ * has them; otherwise the answers live only in the pop-up.
+ */
+function beyondMrdDeviation(fields: FieldDefinition[]): DeviationTrigger | undefined {
+  if (!fields.some((f) => !f.dataOnly && (f.type === 'date' || (f.columns ?? []).some((c) => c.type === 'date')))) return undefined
+  const raised = fields.find((f) => isRaisedField(f.key))
+  const edoc = fields.find((f) => /^e_doc_number$/.test(f.key))
+  const status = fields.find((f) => /approval_status$/.test(f.key))
+  return {
+    when: AND(filled(MRD), gt(LATEST_DATE, MRD)),
+    title: 'Deviation — date beyond MRD',
+    message: 'A date on this activity is beyond the MRD. Say whether a deviation was raised; Yes needs the E-Doc number and its approval status.',
+    raisedField: raised?.key ?? 'deviation_raised',
+    edocField: edoc?.key ?? 'e_doc_number',
+    statusField: status?.key ?? 'deviation_approval_status',
+    statusOptions: DEVIATION_STATUS_OPTIONS,
+    enteredBy: 'PIC',
+    fetchStatus: false,
+    manualStatus: true,
+    approvalChain: false,
+    popupOnly: !raised || !edoc
+  }
+}
 const isApprovalStatus = (s: PpFieldSpec) => (s.t ?? 'text') === 'dropdown' && /approval_status|deviation_status/.test(s.k)
 const manualEdoc = (s: PpFieldSpec): PpFieldSpec =>
   s.dataOnly ? s
@@ -27,7 +59,8 @@ const manualEdoc = (s: PpFieldSpec): PpFieldSpec =>
         : s
 
 function toField(s0: PpFieldSpec): FieldDefinition {
-  const s = manualEdoc(s0)
+  const m = manualEdoc(s0)
+  const s = isRaisedField(m.k) && m.t === 'yesNo' ? { ...m, t: 'dropdown' as const, o: DEVIATION_RAISED_OPTIONS } : m
   return {
     key: s.k,
     label: s.l,
@@ -35,7 +68,7 @@ function toField(s0: PpFieldSpec): FieldDefinition {
     options: s.o,
     columns: s.cols,
     derivedRows: s.derived,
-    rowReview: s.rowReview,
+    rowReview: s.rowReview ? { ...s.rowReview, outsideView: s.rowReview.outsideView ?? MSIL_VIEW } : undefined,
     rowNoun: s.rowNoun,
     maxRows: s.maxRows,
     minRows: s.minRows,
@@ -67,7 +100,13 @@ function toField(s0: PpFieldSpec): FieldDefinition {
     alwaysEditable: s.alwaysEditable || undefined,
     edocFrom: s.edocFrom,
     nextRow: s.nextRow,
+    rowStatus: s.rowStatus,
     lockEarlierRows: s.lockEarlierRows || undefined,
+    groupRowsBy: s.groupRowsBy,
+    showUnderGroupsOf: s.showUnderGroupsOf,
+    groupOffset: s.groupOffset,
+    groupTitles: s.groupTitles,
+    compareWith: s.compareWith,
     isDelayReason: DELAY_REASON_FIELD_KEYS.includes(s.k) || undefined,
     lateWhen: LATE_FIELD_VALUES[s.k],
     insight: INSIGHT_FIELDS[s.k],
@@ -117,12 +156,18 @@ export const PP_ACTIVITIES: ActivityDefinition[] = EPMP_ACTIVITIES.map((spec) =>
     published: true,
     fields,
     validationRules: cfg?.validationRules,
+    cascade: cfg?.cascade,
     parameters: cfg?.parameters ?? act?.parameters,
     groupReviews: cfg?.groupReviews ?? act?.groupReviews,
-    deviation: cfg?.deviation ?? act?.deviation,
+    deviation: cfg?.deviation ?? act?.deviation ?? beyondMrdDeviation(fields),
+    sendBackWhen: cfg?.sendBackWhen,
+    approveWhen: cfg?.approveWhen,
+    approveHint: cfg?.approveHint,
     delayPopup: cfg?.delayPopup,
     showApplicability: cfg?.showApplicability || undefined,
     lockWhen: cfg?.lockWhen,
+    // The vendor sees MSIL as one: no role names, no acceptances (item reviews take the same setting).
+    outsideView: MSIL_VIEW,
     testScenarios: cfg?.testScenarios,
     flow: anyVendor ? FLOW_VENDOR_PIC : FLOW_PIC
   }

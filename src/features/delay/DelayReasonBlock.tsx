@@ -4,10 +4,10 @@ import { makeEntryId } from '../../domain'
 import type { ActivityDefinition, ActivityEntry, TemplateRow } from '../../domain'
 import { useQAStore } from '../../store/qaStore'
 import { FIXED_VENDOR_NAME, usePersonaStore } from '../../store/personaStore'
-import { getPicOn } from '../../engine'
+import { getMilestoneMrd, getPicOn } from '../../engine'
 import { DEMO_TODAY, fmtDate } from '../scope'
 import { DelayReasonDialog } from './DelayReasonDialog'
-import { daysBetween, delayStateOf, isResubmission, needsVendorReason, vendorHoldsDelay } from './delay'
+import { daysBetween, delayStateOf, isBeyondMrd, isResubmission, needsVendorReason, vendorHoldsDelay } from './delay'
 import type { DelayItem } from './delay'
 
 interface Props {
@@ -28,7 +28,7 @@ interface Props {
 
 /** Delay-reason card for the part form: vendor pop-up and status, PIC accept / send back. */
 export function DelayReasonBlock({ activity, row, partNo, partName, entry, plannedEnd, ryg, notApplicable, openRequest, onGiven }: Props) {
-  const { delayReasons, parts, picAssignments, submitDelayReasons, decideDelayReasons } = useQAStore()
+  const { delayReasons, parts, picAssignments, models, submitDelayReasons, decideDelayReasons } = useQAStore()
   const { currentPersona } = usePersonaStore()
   const entryId = makeEntryId(row.id, partNo)
   const { state, latest } = delayStateOf(entryId, delayReasons)
@@ -43,16 +43,18 @@ export function DelayReasonBlock({ activity, row, partNo, partName, entry, plann
     () => ({
       key: entryId, rowId: row.id, partNo, partName, activityId: activity.id, activityName: activity.name, milestoneId: row.milestoneId,
       plannedEnd, daysLate: Math.max(1, plannedEnd ? daysBetween(plannedEnd, DEMO_TODAY) : 1),
-      sentBackComment: state === 'SentBack' ? latest?.decisionComment : undefined
+      sentBackComment: state === 'SentBack' ? latest?.decisionComment : undefined,
+      mrd: getMilestoneMrd(models.find((m) => m.name === parts.find((p) => p.partNo === partNo)?.model), row.milestoneId)
     }),
-    [entryId, row.id, row.milestoneId, partNo, partName, activity.id, activity.name, plannedEnd, state, latest]
+    [entryId, row.id, row.milestoneId, partNo, partName, activity.id, activity.name, plannedEnd, state, latest, models, parts]
   )
   // No forced pop-up on a resubmission after a send-back (the banner below still asks for the reason).
   const mustGive = isVendor && held && needsVendorReason(state) && !isResubmission(entry)
 
   // Pop up once when the vendor opens a late activity that still needs a reason.
   useEffect(() => {
-    if (mustGive) setDialog(true)
+    // Only going beyond MRD pops up on its own; an ordinary delay is asked for inline (and when submitting).
+    if (mustGive && isBeyondMrd(item)) setDialog(true)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [entryId])
   useEffect(() => {
@@ -79,11 +81,12 @@ export function DelayReasonBlock({ activity, row, partNo, partName, entry, plann
     state === 'Accepted' ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
       : state === 'Submitted' ? 'border-blue-200 bg-blue-50 text-blue-900'
         : 'border-red-200 bg-red-50 text-red-900'
+  const what = isBeyondMrd(item) ? 'Reason for beyond MRD' : 'Delay reason'
   const title =
-    state === 'Accepted' ? 'Delay reason accepted'
-      : state === 'Submitted' ? 'Delay reason awaiting the PIC'
-        : state === 'SentBack' ? 'Delay reason sent back by the PIC'
-          : 'Delayed: reason needed from the vendor'
+    state === 'Accepted' ? `${what} accepted`
+      : state === 'Submitted' ? `${what} awaiting ${isVendor ? 'MSIL' : 'the PIC'}`
+        : state === 'SentBack' ? `${what} sent back${isVendor ? ' by MSIL' : ''}`
+          : isBeyondMrd(item) ? 'Beyond MRD: reason needed from the vendor' : 'Delayed: reason needed from the vendor'
 
   return (
     <div className={`mb-4 rounded-lg border px-3 py-2.5 text-sm ${tone}`}>

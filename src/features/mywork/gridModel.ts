@@ -1,3 +1,4 @@
+import { approveAllowed } from '../../engine/rules'
 import type { ActivityDefinition, FieldDefinition } from '../../domain'
 import { makeEntryId } from '../../domain'
 import type { PersonaId } from '../../store/personaStore'
@@ -126,7 +127,8 @@ export function buildRowModel(
     hasValue,
     dirty: Object.keys(edits).length > 0,
     sentBackNotes,
-    ready: !lock && missing.length === 0 && (mode === 'validate' || hasValue)
+    // Validate mode: "Approve only when …" (ActivityDefinition.approveWhen) must hold too.
+    ready: !lock && missing.length === 0 && (mode === 'validate' ? approveAllowed(activity, local, rx) : hasValue)
   }
 }
 

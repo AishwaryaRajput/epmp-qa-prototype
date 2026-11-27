@@ -29,14 +29,17 @@ import type {
   HistoryTransferRequest,
   ProjectArchetype,
   MasterList,
+  AttributeCatalogueEntry,
   AppNotification,
 } from '../domain'
 import type { PersonaId } from './personaStore'
 import { makeEntryId, makeTemplateRowId, DELAY_REASON_OTHERS } from '../domain'
+import { withDashboardExtras } from '../mock/dashboardExtras'
+import { ATTRIBUTE_CATALOGUE } from '../mock/attributeCatalogue'
 import { syncArchetype } from '../domain/governance'
 import { putBlob, deleteBlob, clearBlobs } from './docBlobs'
-import { startReview } from '../engine/rowReview'
-import { detectNotifyChanges, toChange, groupSubmit, groupDecide, canDecideGroup, groupFieldKeys, groupsToRepeat, groupRepeat, rowsToStart, ruleExtra, deviationRequired, overrideEvents, overrideNotices, fieldMissing, openLoopMessage } from '../engine/rules'
+import { newRowFor, startReview, reopenRows, rowStage } from '../engine/rowReview'
+import { detectNotifyChanges, toChange, groupSubmit, groupDecide, canDecideGroup, groupFieldKeys, groupsToRepeat, groupRepeat, rowsToStart, rowsToWithdraw, carryRows, uncarryRows, rowRuleFor, sendBackDue, approveAllowed, ruleExtra, deviationRequired, overrideEvents, overrideNotices, fieldMissing, openLoopMessage } from '../engine/rules'
 import { evaluateRules } from '../engine/saveRules'
 import { validateSave, issuesForTouched } from '../engine/saveRules'
 import type { SaveIssue } from '../engine/saveRules'
@@ -50,6 +53,7 @@ import {
   SEED_SECTIONS,
   SEED_MILESTONES,
   SEED_TEMPLATE_ROWS,
+  UNCONFIGURED,
   SEED_PIC_ASSIGNMENTS,
   SEED_PART_EVENTS,
   SEED_PART_RELEASES,
@@ -62,6 +66,7 @@ import {
 } from '../mock'
 import { deriveTechnicalCategory } from '../domain/timelineCatalog'
 import { buildDemoData } from '../mock/demoParts'
+import { diffEntry, foldSave } from '../engine/changeLog'
 import {
   evaluateCalculatedFields,
   getMilestoneMrd,
@@ -78,6 +83,10 @@ interface QAStoreState {
   masterLists: MasterList[]
   saveMasterList: (list: MasterList) => void
   deleteMasterList: (id: string) => void
+  /** Governance: the fields each source system (ENOVIA, SAP, E-Doc, Regulatory App) can supply; the Builder picks from it. */
+  attributeCatalogue: AttributeCatalogueEntry[]
+  saveAttribute: (a: AttributeCatalogueEntry) => void
+  deleteAttribute: (system: string, key: string) => void
   /** In-app notifications pushed when a notify-on-change field changes. */
   notifications: AppNotification[]
   /** Entry-level actions of the generic field-group review loop (C6). */
@@ -415,6 +424,15 @@ export const useQAStore = create<QAStoreState>()(
     (set, get) => ({
       masterLists: SEED_MASTER_LISTS,
       notifications: [],
+      attributeCatalogue: ATTRIBUTE_CATALOGUE,
+      saveAttribute: (a) =>
+        set((state) => ({ attributeCatalogue: state.attributeCatalogue.some((x) => x.system === a.system && x.key === a.key) ? state.attributeCatalogue.map((x) => (x.system === a.system && x.key === a.key ? a : x)) : [...state.attributeCatalogue, a] })),
+      deleteAttribute: (system, key) =>
+        set((state) => {
+          // An attribute a field still fetches cannot be deleted.
+          const inUse = state.activities.some((act) => act.fields.some((f) => f.source === system && (f as { fetchedAttributeKey?: string }).fetchedAttributeKey === key))
+          return inUse ? {} : { attributeCatalogue: state.attributeCatalogue.filter((x) => !(x.system === system && x.key === key)) }
+        }),
       saveMasterList: (list) =>
         set((state) => ({ masterLists: state.masterLists.some((l) => l.id === list.id) ? state.masterLists.map((l) => (l.id === list.id ? list : l)) : [...state.masterLists, list] })),
       deleteMasterList: (id) =>
@@ -518,7 +536,7 @@ export const useQAStore = create<QAStoreState>()(
       },
       activities: SEED_ACTIVITIES,
       entries: SEED_ENTRIES,
-      dashboards: [generateOverviewDashboardConfig(), ...SEED_ACTIVITIES.map((act) => generateDashboardConfig(act))],
+      dashboards: [generateOverviewDashboardConfig(), ...SEED_ACTIVITIES.map((act) => withDashboardExtras(generateDashboardConfig(act)))],
       models: SEED_MODELS,
       sections: SEED_SECTIONS,
       milestones: SEED_MILESTONES,
@@ -1131,8 +1149,9 @@ export const useQAStore = create<QAStoreState>()(
                 section: sec.id,
                 activityId: targetId,
                 milestoneId: trial,
-                startOffset: -23,
-                endOffset: 3,
+                // The Builder's planned window (Timeline step); the old default only for an activity published without one.
+                startOffset: publishedActivity.defaultWindow?.startOffset ?? -23,
+                endOffset: publishedActivity.defaultWindow?.endOffset ?? 3,
               })),
             ]
           }
@@ -1182,7 +1201,8 @@ export const useQAStore = create<QAStoreState>()(
             const at = new Date().toISOString()
             mergedValues[f.key] = (mergedValues[f.key] as Record<string, any>[]).map((r, i) => {
               const old = before[i] ?? {}
-              const changed = (f.columns ?? []).filter((c) => JSON.stringify(r?.[c.key] ?? '') !== JSON.stringify(old[c.key] ?? '')).map((c) => c.label)
+              // Calculated cells follow the others (not logged); a split header names its side ("Inspection status · PIC").
+              const changed = (f.columns ?? []).filter((c) => !c.calc && JSON.stringify(r?.[c.key] ?? '') !== JSON.stringify(old[c.key] ?? '')).map((c) => (c.group ? `${c.group} · ${c.label}` : c.label))
               const log = Array.isArray(old._log) ? old._log : []
               return changed.length ? { ...r, _log: [...log, { at, by: currentPersona || 'Admin', cells: changed }] } : { ...r, _log: log.length ? log : r?._log }
             })
@@ -1230,6 +1250,29 @@ export const useQAStore = create<QAStoreState>()(
             }
           }
 
+          // History: what this save changed, line by line (one entry per save; a Submit right after carries it).
+          {
+            const lines = diffEntry(activity, existingEntry?.values, calculatedValues, actor)
+            if (lines.length > 0) {
+              const actorName = actor === 'PIC' ? getPicOn(part, state.picAssignments, DEMO_TODAY).name || undefined : undefined
+              updatedEntry = { ...updatedEntry, history: [...updatedEntry.history, { timestamp: now, persona: actor as any, actorName, action: 'Saved', changes: lines }] }
+            }
+          }
+
+          // Rows sent on their own (RowReview.sendEachRow): their first reviewer hears of them at once.
+          let sentNotes: AppNotification[] = []
+          for (const f of activity.fields) {
+            const rv = f.rowReview
+            if (!rv?.sendEachRow) continue
+            const before: Record<string, any>[] = Array.isArray(existingEntry?.values?.[f.key]) ? existingEntry!.values[f.key] : []
+            const after: Record<string, any>[] = Array.isArray(calculatedValues[f.key]) ? calculatedValues[f.key] : []
+            const sent = after.filter((r, i) => rowStage(r, rv) === 0 && rowStage(before[i] ?? {}, rv) < 0)
+            if (sent.length === 0) continue
+            const noun = f.rowNoun ?? 'row'
+            const nos = sent.map((r) => r.point_no ?? r._sl).filter((x) => x !== undefined && x !== '').join(', ')
+            sentNotes = [...sentNotes, { id: `ntf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, at: now, roles: [rv.stages[0].role], partNo, rowId: templateRowId, activityId, title: `${activity.name}: ${sent.length} ${noun}${sent.length === 1 ? '' : 's'} to decide`, detail: `Sent by ${actor}${nos ? ` (#${nos})` : ''}` }]
+          }
+
           // Merge field metadata/status
           if (!updatedEntry.fieldMeta) {
             updatedEntry.fieldMeta = {}
@@ -1244,7 +1287,7 @@ export const useQAStore = create<QAStoreState>()(
           // C4: a notify-on-change field replaced after its first save keeps the old value (struck through in the form),
           // is written to the audit log and pushes a notification to the configured roles.
           const changes = detectNotifyChanges(activity, existingEntry?.values, calculatedValues)
-          let notifications = state.notifications
+          let notifications = [...state.notifications, ...sentNotes]
           let auditLog = state.auditLog
           if (changes.length > 0) {
             const hist = { ...(updatedEntry.fieldHistory ?? {}) }
@@ -1256,11 +1299,8 @@ export const useQAStore = create<QAStoreState>()(
               newNotes.push({ id: `ntf-${stamp}`, at: now, roles: c.roles, partNo, rowId: templateRowId, activityId, title: `${c.field.label} changed`, detail: `${String(c.from)} → ${String(c.to ?? '(cleared)')} by ${actor}` })
               newAudit.push({ id: `aud-${stamp}`, at: now, persona: (currentPersona || 'Admin') as PersonaId, actorName: actor, action: 'Field changed', partNo, activityId, templateRowId, detail: `${c.field.label}: ${String(c.from)} → ${String(c.to ?? '(cleared)')}` })
             }
-            updatedEntry = {
-              ...updatedEntry,
-              fieldHistory: hist,
-              history: [...updatedEntry.history, ...changes.map((c) => ({ timestamp: now, persona: actor as any, action: `${c.field.label} changed: ${String(c.from)} → ${String(c.to ?? '(cleared)')}` }))]
-            }
+            // The change itself is in the save's History entry (above).
+            updatedEntry = { ...updatedEntry, fieldHistory: hist }
             notifications = [...notifications, ...newNotes]
             auditLog = [...auditLog, ...newAudit]
           }
@@ -1316,10 +1356,32 @@ export const useQAStore = create<QAStoreState>()(
 
           // "Start a new row when …" (e.g. a cycle closed as Open → the next cycle; Re-PPVT → fresh PPVT results): one
           // empty row per table, decided on the saved values; a table with `sendBack` returns the form to its filler.
+          // Accepted rows the reviewer judged not done go back to the filler (RowReview.reopenWhen).
+          {
+            const reopened = reopenRows(activity, updatedEntry.values, rowRuleFor(activity, updatedEntry.values, { ...rctx, groupState: updatedEntry.groupReviews }))
+            if (reopened !== updatedEntry.values) updatedEntry = { ...updatedEntry, values: evaluateCalculatedFields(activity, reopened, part, rctx.mrd, undefined, { ...rctx, groupState: updatedEntry.groupReviews }) }
+          }
+          // A started row nobody filled is withdrawn once its keep condition stops holding (nextRow.keepWhile).
+          const withdrawing = rowsToWithdraw(activity, updatedEntry.values, { ...rctx, groupState: updatedEntry.groupReviews })
+          if (withdrawing.length > 0) {
+            let vals = { ...updatedEntry.values }
+            for (const f of withdrawing) {
+              const n = (vals[f.key] as unknown[]).length
+              vals[f.key] = (vals[f.key] as unknown[]).slice(0, -1)
+              vals = uncarryRows(f, vals, n, activity.fields.find((x) => x.key === f.nextRow?.carry?.table))
+            }
+            vals = evaluateCalculatedFields(activity, vals, part, rctx.mrd, undefined, { ...rctx, groupState: updatedEntry.groupReviews })
+            updatedEntry = { ...updatedEntry, values: vals, history: [...updatedEntry.history, ...withdrawing.map((f) => ({ timestamp: now, persona: actor as any, action: `${f.label}: ${f.rowNoun ?? 'row'} withdrawn (waiting for the corrected points)` }))] }
+          }
           const starting = rowsToStart(activity, updatedEntry.values, { ...rctx, groupState: updatedEntry.groupReviews })
           if (starting.length > 0) {
             let vals = { ...updatedEntry.values }
-            for (const f of starting) vals[f.key] = [...(Array.isArray(vals[f.key]) ? vals[f.key] : []), {}]
+            // A started row carries the cells the system fills (e.g. its target date from the latest correction timeline).
+            for (const f of starting) {
+              vals[f.key] = [...(Array.isArray(vals[f.key]) ? vals[f.key] : []), newRowFor(f, 'System', updatedEntry.values)]
+              // Round n closes: its open items carry into round n + 1 (nextRow.carry).
+              vals = carryRows(activity, f, vals, { ...rctx, groupState: updatedEntry.groupReviews })
+            }
             vals = evaluateCalculatedFields(activity, vals, part, rctx.mrd, undefined, { ...rctx, groupState: updatedEntry.groupReviews })
             const back = starting.find((f) => f.nextRow!.sendBack)
             const sendBack = !!back && (updatedEntry.validationState === 'Submitted' || updatedEntry.validationState === 'Approved')
@@ -1329,7 +1391,17 @@ export const useQAStore = create<QAStoreState>()(
               const filler = back!.enteredBy && back!.enteredBy !== 'System' ? back!.enteredBy : 'Vendor'
               notifications = [...notifications, { id: `ntf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, at: now, roles: [filler], partNo, rowId: templateRowId, activityId, title: `${activity.name}: sent back`, detail: back!.nextRow!.sendBack! }]
             }
-            updatedEntry = { ...updatedEntry, values: vals, history: [...updatedEntry.history, ...logs], ...(sendBack ? { validationState: 'Sent back' as const, currentStepIndex: 0 } : {}) }
+            // Started during the filler's own work (draft / sent back): their Submit returns the form to them (see below).
+            const pending = !!back && !sendBack ? { pendingSendBack: back!.nextRow!.sendBack } : {}
+            updatedEntry = { ...updatedEntry, ...pending, values: vals, history: [...updatedEntry.history, ...logs], ...(sendBack ? { validationState: 'Sent back' as const, currentStepIndex: 0 } : {}) }
+          }
+
+          // "Send back to the vendor when …" (e.g. NG points that need the vendor's timeline and plan): a submitted form
+          // returns to the vendor with the configured comment.
+          if ((updatedEntry.validationState === 'Submitted' || updatedEntry.validationState === 'Approved') && sendBackDue(activity, updatedEntry.values, { ...rctx, groupState: updatedEntry.groupReviews })) {
+            const comment = activity.sendBackWhen!.comment
+            notifications = [...notifications, { id: `ntf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, at: now, roles: ['Vendor'], partNo, rowId: templateRowId, activityId, title: `${activity.name}: sent back`, detail: comment }]
+            updatedEntry = { ...updatedEntry, validationState: 'Sent back', currentStepIndex: 0, history: [...updatedEntry.history, { timestamp: now, persona: actor as any, action: 'Sent back', comment } as any] }
           }
 
           const updatedEntries = state.entries.map((e) =>
@@ -1696,10 +1768,23 @@ export const useQAStore = create<QAStoreState>()(
             const row = state.templateRows.find((r) => r.id === entry.templateRowId)
             const model = part ? state.models.find((m) => m.name === part.model) : undefined
             if (row && openLoopMessage(activity, entry.values, ruleContext(activity, row, part, entry, model), action === 'Submit' ? currentPersona : undefined, action === 'Submit')) return {}
+            // "Approve only when …" (e.g. the case is not open): refused everywhere, not only hidden in the form.
+            if (action === 'Approve' && row && !approveAllowed(activity, entry.values, ruleContext(activity, row, part, entry, model))) return {}
           }
           let transitioned = transitionEntry(activity, entry, action, comment, currentPersona, actorName)
+          transitioned = { ...transitioned, history: foldSave(transitioned.history) }
           if (action === 'Submit' || transitioned.validationState === 'Submitted') {
             transitioned = { ...transitioned, values: startReview(activity, transitioned.values) }
+          }
+          // The Submit started a row its filler must fill (e.g. the Re-PPVT after an NG PPVT): straight back to them.
+          let notifications = state.notifications
+          if (action === 'Submit' && transitioned.validationState === 'Submitted' && transitioned.pendingSendBack) {
+            const at = new Date().toISOString()
+            const comment = transitioned.pendingSendBack
+            notifications = [...notifications, { id: `ntf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`, at, roles: ['Vendor'], partNo: entry.partNo, rowId: entry.templateRowId, activityId: entry.activityId, title: `${activity.name}: sent back`, detail: comment }]
+            transitioned = { ...transitioned, pendingSendBack: undefined, validationState: 'Sent back', currentStepIndex: 0, history: [...transitioned.history, { timestamp: at, persona: 'System' as any, action: 'Sent back', comment }] }
+          } else if (transitioned.pendingSendBack && transitioned.validationState !== 'Draft' && transitioned.validationState !== 'Sent back') {
+            transitioned = { ...transitioned, pendingSendBack: undefined }
           }
 
           // Approving a resubmission clears the latest open NG round.
@@ -1714,7 +1799,8 @@ export const useQAStore = create<QAStoreState>()(
           }
 
           return {
-            entries: state.entries.map((e) => (e.id === entryId ? transitioned : e))
+            entries: state.entries.map((e) => (e.id === entryId ? transitioned : e)),
+            notifications
           }
         }),
 
@@ -1888,7 +1974,7 @@ export const useQAStore = create<QAStoreState>()(
         set({
           activities: SEED_ACTIVITIES,
           entries: SEED_ENTRIES,
-          dashboards: [generateOverviewDashboardConfig(), ...SEED_ACTIVITIES.map((act) => generateDashboardConfig(act))],
+          dashboards: [generateOverviewDashboardConfig(), ...SEED_ACTIVITIES.map((act) => withDashboardExtras(generateDashboardConfig(act)))],
           models: SEED_MODELS,
           sections: SEED_SECTIONS,
           milestones: SEED_MILESTONES,
@@ -1918,7 +2004,7 @@ export const useQAStore = create<QAStoreState>()(
       // v2: planned dates removed from activities; entries keyed by template row. v3: PIC assignments. v4: part applicability. v6: default "Completion rate by Model / Department" charts. v7: part master lifted into store (manual/dummy parts + ECN transfer). v8: PIC release-to-vendor gate. v9: vendor-set planned timelines. v10: actions/recommendations on entries. v11: cross-activity dashboards. v12: table field type + SOR activity. v13: removed Temporary/Permanent from PIC assignments. v14: manpower planning (vendor info + visits). v15: seed activities replaced with ~45 PPT blueprints + deviations on entries. v20: delay reasons (vendor gives, PIC accepts or sends back). v19: vendor acknowledge/return of released parts, ddvm/dvm personas removed. v44: governance archetypes (WBS templates feed the Activity Builder). Stale data is dropped.
       version: STORE_VERSION,
       // Real migration (see ./migrate): keeps entries and activities, converts old rules, maps renamed pp-9 keys.
-      migrate: (persisted, from) => migrateStore(persisted, from, { activities: SEED_ACTIVITIES, masterLists: SEED_MASTER_LISTS, templateRows: SEED_TEMPLATE_ROWS, archetypes: SEED_ARCHETYPES }) as any
+      migrate: (persisted, from) => migrateStore(persisted, from, { activities: SEED_ACTIVITIES, masterLists: SEED_MASTER_LISTS, templateRows: SEED_TEMPLATE_ROWS, archetypes: SEED_ARCHETYPES, unconfigured: UNCONFIGURED }) as any
     }
   )
 )

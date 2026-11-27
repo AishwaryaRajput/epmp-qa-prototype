@@ -1,7 +1,9 @@
 import { useMemo } from 'react'
 import { makeEntryId } from '../../domain'
 import type { PartRecord } from '../../domain'
-import { getFilteredData, getPicOn } from '../../engine'
+import { entryReturns, getFilteredData, getPicOn } from '../../engine'
+import { approveAllowed } from '../../engine/rules'
+import { ruleContext } from '../../engine/saveRules'
 import { useQAStore } from '../../store/qaStore'
 import type { PersonaId } from '../../store/personaStore'
 import { FIXED_VENDOR_NAME, usePersonaStore } from '../../store/personaStore'
@@ -38,6 +40,12 @@ export interface ApprovalRow {
   submittedOn?: string // ISO date-time
   /** Opens the activity form for this part. */
   rowId: string
+  /** Times the item was sent back so far (0 = first submission); the flow is returns + 1. */
+  returns?: number
+  /** The latest send-back comment (what to correct). */
+  lastReturn?: string
+  /** When the item is due (its planned end), shown on returned work. */
+  due?: string
   /** How to action it in bulk (entry items have no bulk action). */
   approve?:
     | { kind: 'entry'; entryId: string }
@@ -80,6 +88,10 @@ export function useApprovalRows(): ApprovalRow[] {
       { milestone: 'All', section: 'All', model: 'All', vendor: 'All', type: 'All' }, 'overview', DEMO_TODAY
     ).filter((i) => partInScope(i.part, currentPersona))
 
+    const returnsOf = (i: (typeof insts)[number]) => {
+      const r = entryReturns(i.entry)
+      return { returns: r.returns, lastReturn: r.lastComment, due: i.dates.status === 'resolved' ? i.dates.end : undefined }
+    }
     const STATUS_LABEL: Record<string, string> = { NotStarted: 'Not started', Draft: 'Draft', 'Sent back': 'Sent back' }
 
     // 1a) Data entry: activities open for THIS role to fill (not started, draft, sent back).
@@ -91,6 +103,7 @@ export function useApprovalRows(): ApprovalRow[] {
         ...base(i.part, i.row.id),
         title: i.activity.name,
         statusLabel: STATUS_LABEL[i.status] ?? i.status,
+        ...returnsOf(i),
         submittedByRole: '',
         submittedByName: '',
         submittedOn: i.entry?.updatedAt,
@@ -107,10 +120,12 @@ export function useApprovalRows(): ApprovalRow[] {
         type: 'Data Validation',
         ...base(i.part, i.row.id),
         title: i.activity.name,
+        ...returnsOf(i),
         submittedByRole: (sub?.persona as PersonaId) ?? 'Vendor',
         submittedByName: sub?.actorName || (sub?.persona === 'Vendor' ? i.part.vendorName : sub?.persona || FIXED_VENDOR_NAME),
         submittedOn: sub?.timestamp ?? i.entry?.updatedAt,
-        approve: { kind: 'entry', entryId: makeEntryId(i.row.id, i.part.partNo) }
+        // "Approve only when …" (e.g. the case is still open): no quick Approve; the part form shows what is next.
+        approve: approveAllowed(i.activity, i.entry?.values ?? {}, ruleContext(i.activity, i.row, i.part, i.entry, i.model)) ? { kind: 'entry', entryId: makeEntryId(i.row.id, i.part.partNo) } : undefined
       })
     }
 

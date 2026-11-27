@@ -9,6 +9,8 @@ export const K = (value: string | number | boolean): Operand => ({ kind: 'const'
 export const TODAY: Operand = { kind: 'today' }
 export const MRD: Operand = { kind: 'mrd' }
 export const PLANNED_END: Operand = { kind: 'plannedEnd' }
+/** The latest date entered on the form (see Operand 'latestDate'). */
+export const LATEST_DATE: Operand = { kind: 'latestDate' }
 export const OFFSET = (base: Operand, days: number | { param: string; negate?: boolean }): Operand => ({ kind: 'offset', base, days })
 export const PARAM = (key: string): Operand => ({ kind: 'param', key })
 

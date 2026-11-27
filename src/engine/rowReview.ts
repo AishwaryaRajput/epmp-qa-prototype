@@ -7,9 +7,9 @@
  *   _stage   -1 / missing = with the Vendor, 0..n-1 = awaiting that stage, n = closed
  *   _outcome 'Accepted' | 'Rejected' once closed
  *   _note    { by, text } the reason a row was sent back (the Vendor sees it only when the row is back with the Vendor)
- *   _log     short trail of the decisions taken on the row
+ *   _log     the row's history: every decision, send-back and (re)submission, dated (RowLogEntry; older rows hold text)
  */
-import type { ActivityDefinition, ColumnCondition, ConditionNode, FieldDefinition, RowReview, RowReviewStage, TableColumn } from '../domain'
+import type { ActivityDefinition, ColumnCondition, ConditionNode, FieldDefinition, RowLogEntry, RowReview, RowReviewStage, TableColumn } from '../domain'
 import type { PersonaId } from '../store/personaStore'
 
 export type Row = Record<string, any>
@@ -27,9 +27,17 @@ export function reviewFields(def: Pick<ActivityDefinition, 'fields'>): FieldDefi
   return def.fields.filter((f) => f.type === 'table' && f.rowReview && f.rowReview.stages.length > 0)
 }
 
-/** True when the activity has a review table that currently holds rows (so entry-level Approve / Send back do not apply). */
+/**
+ * True when the activity has a review table that currently holds rows (so entry-level Approve / Send back do not apply).
+ * A table that does not approve the form when every row is closed (rowReview.approveWhenClosed false) counts only while
+ * some row is still open: then the reviewer approves or sends back the whole form as usual.
+ */
 export function hasReviewRows(def: Pick<ActivityDefinition, 'fields'>, values: Record<string, any> | undefined): boolean {
-  return reviewFields(def).some((f) => Array.isArray(values?.[f.key]) && values![f.key].length > 0)
+  return reviewFields(def).some((f) => {
+    const rows: Row[] = Array.isArray(values?.[f.key]) ? values![f.key] : []
+    if (rows.length === 0) return false
+    return f.rowReview!.approveWhenClosed !== false || rows.some((r) => !isRowClosed(r, f.rowReview!))
+  })
 }
 
 /** Every column a stage fills (decision, route, comment and its extra columns). */
@@ -50,9 +58,57 @@ export function rowStage(row: Row, rv: RowReview): number {
 }
 export const isRowClosed = (row: Row, rv: RowReview) => rowStage(row, rv) >= rv.stages.length
 
-/** Label for the status cell. The Vendor sees "Under review" instead of the internal stage names. */
-export function rowStatusLabel(row: Row, rv: RowReview, persona: string): string {
+/**
+ * The approval workflow of a reviewed table, per stage role: rows pending that role's decision, and rows that role sent
+ * back (to the filler or an earlier reviewer) that are not yet resubmitted. Roles come from the configured stages.
+ */
+export function reviewPipeline(field: Pick<FieldDefinition, 'rowReview'>, rows: unknown): { role: string; pending: number; returned: number }[] {
+  const rv = field.rowReview
+  if (!rv || !Array.isArray(rows)) return []
+  return rv.stages.map((st, i) => ({
+    role: st.role,
+    pending: (rows as Row[]).filter((r) => rowStage(r, rv) === i).length,
+    returned: (rows as Row[]).filter((r) => r?._note?.by === st.role && !isRowClosed(r, rv)).length
+  }))
+}
+
+/**
+ * "Whole set" (RowReview.wholeSet): a row that has reached stage s still waits while any row of the table is before s
+ * (with the filler, or with an earlier reviewer). Without the setting no row is ever held.
+ */
+export function isRowHeld(rv: RowReview, rows: Row[], row: Row): boolean {
+  if (!rv.wholeSet) return false
   const s = rowStage(row, rv)
+  if (s <= 0 || s >= rv.stages.length) return false
+  return rows.some((r) => rowStage(r, rv) < s)
+}
+
+/** The row's history as entries (text entries from before dated history are kept as they are). */
+export function rowLog(row: Row): (RowLogEntry | string)[] {
+  return Array.isArray(row?._log) ? row._log : []
+}
+const pushLog = (row: Row, e: RowLogEntry) => { row._log = [...rowLog(row), e] }
+const nowIso = () => new Date().toISOString()
+
+/**
+ * The history an outside role sees (RowReview.outsideView): its own entries and what was sent back to it, every
+ * reviewer shown under one name; internal decisions (acceptances, routes between reviewers) are left out.
+ */
+export function outsideLog(rv: RowReview, row: Row, persona: string): (RowLogEntry | string)[] | null {
+  const ov = rv.outsideView
+  if (!ov || !ov.roles.includes(persona as PersonaId)) return null
+  return rowLog(row).flatMap((e) => {
+    if (typeof e === 'string') return []
+    if (e.by === persona) return [e]
+    if (e.to === persona) return [{ ...e, by: ov.reviewersAs }]
+    return []
+  })
+}
+
+/** Label for the status cell. The Vendor sees "Under review" instead of the internal stage names. */
+export function rowStatusLabel(row: Row, rv: RowReview, persona: string, rows: Row[] = []): string {
+  const s = rowStage(row, rv)
+  if (persona !== 'Vendor' && isRowHeld(rv, rows, row)) return `Queued for ${rv.stages[s].role}`
   if (s < 0) return row?._note ? 'Returned to Vendor' : 'With Vendor'
   if (s >= rv.stages.length) return row?._outcome === 'Rejected' ? 'Closed – Rejected' : 'Closed – Accepted'
   if (persona === 'Vendor') return 'Under review'
@@ -110,14 +166,49 @@ export function visibleColumns(field: FieldDefinition, rows: Row[], persona: str
  */
 export function cellEditable(field: FieldDefinition, col: TableColumn, row: Row, persona: string, entryState: string | undefined, rule?: RowRule): boolean {
   if (!columnVisible(field, col, row, persona, rule)) return false
+  if (col.lockRule && rule && rule(col.lockRule, row)) return false
   const rv = field.rowReview
   const i = rv ? columnStage(rv, col.key) : -1
-  if (rv && i >= 0) return persona === rv.stages[i].role && rowStage(row, rv) === i
-  const owner = col.enteredBy ?? field.enteredBy
+  if (rv && i >= 0) return persona === rv.stages[i].role && (rowStage(row, rv) === i || (i === rv.stages.length - 1 && objectable(field, row, persona, rule)))
+  if (col.autoFill) return false
+  const owner = cellOwner(field, col, row)
   if (owner === 'System' || owner !== persona) return false
+  // A reviewer's own row (e.g. the PIC's NG point) stays theirs to edit while it is not in review.
+  // So do its own columns on another's row (e.g. MSIL's judgment of a point) while it may still object to that row.
+  if (rv?.reviewerAddsRows && rv.stages.some((s) => s.role === persona)) return rowStage(row, rv) < 0 || objectable(field, row, persona, rule)
   // Filled by its owner after the row was accepted, whatever the entry's state (columnVisible checked the acceptance).
   if (col.fillAfterAccept) return true
   if (rv && rowStage(row, rv) >= 0) return false // the Vendor's columns lock once the row is submitted
+  return entryState === undefined || entryState === 'Draft' || entryState === 'Sent back'
+}
+
+/** Who fills this cell: the role named in the row's `ownerFrom` column, else the column's / table's owner. */
+export function cellOwner(field: FieldDefinition, col: TableColumn, row: Row): string | undefined {
+  const named = col.ownerFrom ? String(row?.[col.ownerFrom] ?? '') : ''
+  return named || col.enteredBy || field.enteredBy
+}
+
+/** A new row of the table: cells the system fills when a row is added (who added it, the current value of a field). */
+export function newRowFor(field: FieldDefinition, persona: string, values: Record<string, any> = {}): Row {
+  const row: Row = {}
+  for (const c of field.columns ?? []) {
+    const a = c.autoFill
+    if (!a) continue
+    const v = a.from === 'author' ? persona : values[a.key]
+    if (v !== undefined && v !== null && v !== '') row[c.key] = v
+  }
+  return row
+}
+
+/** May `persona` add rows to this review table now? */
+export function canAddReviewRows(field: FieldDefinition, persona: string, entryState: string | undefined): boolean {
+  const rv = field.rowReview
+  if (!rv || field.derivedRows) return false
+  const cols = field.columns ?? []
+  const owns = cols.some((c) => columnStage(rv, c.key) < 0 && !c.autoFill && (c.enteredBy ?? field.enteredBy) === persona)
+  const allowed = field.addRowsBy ? field.addRowsBy.includes(persona as never) : owns
+  if (!allowed) return false
+  if (rv.reviewerAddsRows && rv.stages.some((s) => s.role === persona)) return true
   return entryState === undefined || entryState === 'Draft' || entryState === 'Sent back'
 }
 
@@ -156,7 +247,7 @@ const stageIndexOfRole = (rv: RowReview, role: string, before: number) => rv.sta
  * Takes the decision `persona` has entered on a row that is awaiting them. `edits` carries the cells they typed
  * (only this stage's columns are taken from it). Returns the row after the move, or an error message.
  */
-export function decideRow(field: FieldDefinition, stored: Row, persona: string, edits?: Row): { row?: Row; error?: string } {
+export function decideRow(field: FieldDefinition, stored: Row, persona: string, edits?: Row, at: string = nowIso()): { row?: Row; error?: string } {
   const rv = field.rowReview
   if (!rv) return { error: 'This table has no review chain.' }
   const i = rowStage(stored, rv)
@@ -187,9 +278,10 @@ export function decideRow(field: FieldDefinition, stored: Row, persona: string, 
     if (c?.showWhen && !matches(c.showWhen, row)) delete row[k]
   }
 
+  if (st.recordTo && isBlank(row[st.recordTo.column]) && (!st.recordTo.when || matches(st.recordTo.when, row))) row[st.recordTo.column] = decision
+
   const noteText = st.commentColumn && !isBlank(row[st.commentColumn]) ? String(row[st.commentColumn]) : ''
-  const log = [...(Array.isArray(row._log) ? row._log : []), `${st.role}: ${decision}${noteText ? ` – ${noteText}` : ''}`]
-  row._log = log
+  const entry: RowLogEntry = { at, by: st.role, action: decision, ...(noteText ? { text: noteText } : {}) }
   delete row._note
 
   const clearFrom = (from: number) => {
@@ -199,6 +291,7 @@ export function decideRow(field: FieldDefinition, stored: Row, persona: string, 
   }
 
   if (decision === st.acceptValue) {
+    pushLog(row, entry)
     row._stage = i + 1
     if (i + 1 >= n) row._outcome = 'Accepted'
     return { row }
@@ -208,6 +301,7 @@ export function decideRow(field: FieldDefinition, stored: Row, persona: string, 
   let route = st.rejectTo.length === 1 ? st.rejectTo[0] : st.rejectTo.find((r) => r.label === String(row[st.routeColumn ?? ''] ?? ''))
   if (!route) return { error: `Choose where to send it${st.routeColumn ? ` (${colOf(st.routeColumn)?.label ?? 'route'})` : ''}.` }
 
+  pushLog(row, { ...entry, to: route.to })
   if (route.to === 'Close') {
     row._stage = n
     row._outcome = 'Rejected'
@@ -248,6 +342,7 @@ function stageIndexList(rv: RowReview, from: number): number[] {
  * decision's mandatory cells. Returns the rows awaiting and a one-line description of what is missing ('' when complete).
  */
 export function decisionStatus(field: FieldDefinition, rows: Row[], persona: string): { awaiting: number[]; missing: string } {
+  // rowsAwaiting leaves out rows held by "whole set" (an earlier stage still has rows).
   const rv = field.rowReview
   const awaiting = rowsAwaiting(field, rows, persona)
   if (!rv || awaiting.length === 0) return { awaiting, missing: '' }
@@ -271,20 +366,86 @@ export function decisionStatus(field: FieldDefinition, rows: Row[], persona: str
   return { awaiting, missing: parts.length ? `Missing: ${parts.join('; ')}.` : '' }
 }
 
-/** On Vendor Submit: every row still with the Vendor enters stage 0. Returns new values (unchanged object when nothing applies). */
-export function startReview(def: Pick<ActivityDefinition, 'fields'>, values: Record<string, any>): Record<string, any> {
+/**
+ * On the filler's Submit: every row still with them enters stage 0, with a dated "Submitted" / "Resubmitted" entry in
+ * its history naming the cells they changed since `prev` (the values before this round, when given). Returns new
+ * values (unchanged object when nothing applies).
+ */
+/**
+ * RowReview.acceptOnSubmit: a row accepted on submit that the last stage's reviewer may still object to (while the
+ * table's `objectWhile` holds for it). `rule` evaluates the condition with the form's values.
+ */
+export function objectable(field: FieldDefinition, row: Row, persona: string, rule?: RowRule): boolean {
+  const rv = field.rowReview
+  if (!rv?.acceptOnSubmit || !row?._auto || !isRowClosed(row, rv) || row._outcome !== 'Accepted') return false
+  if (rv.stages[rv.stages.length - 1]?.role !== persona) return false
+  return !rv.objectWhile || !rule || rule(rv.objectWhile, row)
+}
+
+/** RowReview.reopenWhen: accepted rows that go back to the filler now (the decision cleared, logged). */
+export function reopenRows(def: Pick<ActivityDefinition, 'fields'>, values: Record<string, any>, rule: RowRule, at: string = nowIso()): Record<string, any> {
+  let out = values
+  for (const f of def.fields) {
+    const rv = f.rowReview
+    if (!rv?.reopenWhen || !Array.isArray(values[f.key])) continue
+    let changed = false
+    const rows = (values[f.key] as Row[]).map((r) => {
+      if (!isRowClosed(r, rv) || !rule(rv.reopenWhen!, r)) return r
+      changed = true
+      const o: Row = { ...r, _stage: -1 }
+      delete o._outcome
+      delete o._auto
+      for (const st of rv.stages) delete o[st.decisionColumn]
+      pushLog(o, { at, by: rv.stages[rv.stages.length - 1].role, action: 'Sent back', text: 'Not closed: new plan and target date needed', to: f.enteredBy === 'System' ? 'Vendor' : (f.enteredBy as string) })
+      return o
+    })
+    if (changed) out = { ...out, [f.key]: rows }
+  }
+  return out
+}
+
+/** The reviewer objects to a row accepted on submit (its decision set to the reject value, with the remark). */
+export function objectToRow(field: FieldDefinition, stored: Row, persona: string, edits: Row, at: string = nowIso()): { row?: Row; error?: string } {
+  const rv = field.rowReview!
+  const idx = rv.stages.length - 1
+  const st = rv.stages[idx]
+  const reopened: Row = { ...stored, _stage: idx }
+  delete reopened._outcome
+  delete reopened._auto
+  return decideRow(field, reopened, persona, { ...edits, [st.decisionColumn]: st.rejectValue }, at)
+}
+
+export function startReview(def: Pick<ActivityDefinition, 'fields'>, values: Record<string, any>, prev?: Record<string, any>, at: string = nowIso(), only?: { field: string; rows: number[] }): Record<string, any> {
   const fields = reviewFields(def)
   if (fields.length === 0) return values
   const next = { ...values }
+  const show = (v: unknown) => (isBlank(v) ? '—' : String(v))
   for (const f of fields) {
     const rv = f.rowReview!
     if (!Array.isArray(next[f.key])) continue
-    // Rows going (back) to review start clean: the reviewers decide again; the trail stays in _log.
-    next[f.key] = next[f.key].map((r: Row) => {
+    const before: Row[] = Array.isArray(prev?.[f.key]) ? prev![f.key] : []
+    const entryCols = (f.columns ?? []).filter((c) => columnStage(rv, c.key) < 0 && c.enteredBy !== 'System' && !c.calc && !c.autoFill)
+    // Rows going (back) to review start clean: the reviewers decide again; the history stays in _log.
+    if (only && only.field !== f.key) continue
+    next[f.key] = next[f.key].map((r: Row, i: number) => {
       if (rowStage(r, rv) >= 0) return r
+      if (only && !only.rows.includes(i)) return r
+      // A row carried into a new round that nobody has worked on yet stays with its filler (nothing to review).
+      if (r._carry && entryCols.every((c) => (Array.isArray(r._kept) && r._kept.includes(c.key)) || isBlank(r[c.key]))) return r
       const o: Row = { ...r, _stage: 0 }
       for (const st of rv.stages) for (const k of stageColumnKeys(st)) delete o[k]
+      const again = rowLog(r).length > 0 || !!r._note
+      const old = before[i]
+      const changes = old ? entryCols.filter((c) => show(old[c.key]) !== show(r[c.key])).map((c) => ({ column: c.label, from: show(old[c.key]), to: show(r[c.key]) })) : []
+      pushLog(o, { at, by: f.enteredBy, action: only ? (again ? 'Sent again' : 'Sent') : again ? 'Resubmitted' : 'Submitted', ...(changes.length && again ? { changes } : {}) })
       delete o._note
+      // Accepted on submit: closed at once; the reviewer may still object (objectable).
+      if (rv.acceptOnSubmit) {
+        for (const st of rv.stages) o[st.decisionColumn] = st.acceptValue
+        o._stage = rv.stages.length
+        o._outcome = 'Accepted'
+        o._auto = true
+      }
       return o
     })
   }
@@ -292,15 +453,32 @@ export function startReview(def: Pick<ActivityDefinition, 'fields'>, values: Rec
 }
 
 /**
+ * RowReview.sendEachRow: may `persona` send this row to the first stage on its own now? It is with them (not in review),
+ * they fill its entry cells, it is complete for them, and it holds their work (a carried row nobody touched does not).
+ */
+export function canSendRow(field: FieldDefinition, row: Row, persona: string, entryState: string | undefined, rule?: RowRule): boolean {
+  const rv = field.rowReview
+  if (!rv?.sendEachRow || rowStage(row, rv) >= 0 || field.enteredBy !== persona) return false
+  const own = (field.columns ?? []).filter((c) => columnStage(rv, c.key) < 0 && c.enteredBy !== 'System' && !c.calc && !c.autoFill && cellOwner(field, c, row) === persona)
+  if (!own.some((c) => !isBlank(row[c.key]) && !(Array.isArray(row._kept) && row._kept.includes(c.key)))) return false
+  return missingRequiredCells(field, [row], persona, entryState, rule).length === 0
+}
+
+/**
  * The whole form sent back to the Vendor (e.g. the category counts are wrong): every row not yet closed returns to the
  * Vendor with the reviewer's note, so the Vendor corrects it and submits again; closed rows stay closed.
  */
-export function returnOpenRows(def: Pick<ActivityDefinition, 'fields'>, values: Record<string, any>, by: string, text: string): Record<string, any> {
+export function returnOpenRows(def: Pick<ActivityDefinition, 'fields'>, values: Record<string, any>, by: string, text: string, at: string = nowIso()): Record<string, any> {
   const next = { ...values }
   for (const f of reviewFields(def)) {
     const rv = f.rowReview!
     if (!Array.isArray(next[f.key])) continue
-    next[f.key] = next[f.key].map((r: Row) => (isRowClosed(r, rv) || rowStage(r, rv) < 0 ? r : { ...r, _stage: -1, _note: { by, text } }))
+    next[f.key] = next[f.key].map((r: Row) => {
+      if (isRowClosed(r, rv) || rowStage(r, rv) < 0) return r
+      const o: Row = { ...r, _stage: -1, _note: { by, text } }
+      pushLog(o, { at, by, action: 'Sent back', text, to: f.enteredBy })
+      return o
+    })
   }
   return next
 }
@@ -325,7 +503,8 @@ export function reviewEntryState(def: Pick<ActivityDefinition, 'fields'>, values
   }
   if (!any) return null
   if (withVendor) return 'Sent back'
-  return inReview ? 'Submitted' : 'Approved'
+  // Every row closed approves the form, unless the table says more follows (the reviewer then approves it).
+  return inReview || fields.some((f) => f.rowReview!.approveWhenClosed === false) ? 'Submitted' : 'Approved'
 }
 
 /** Roles that currently have rows to decide (for the My Work queues). */
@@ -336,7 +515,7 @@ export function waitingRoles(def: Pick<ActivityDefinition, 'fields'>, values: Re
     const rows: Row[] = Array.isArray(values?.[f.key]) ? values![f.key] : []
     for (const r of rows) {
       const s = rowStage(r, rv)
-      if (s >= 0 && s < rv.stages.length) out.add(rv.stages[s].role)
+      if (s >= 0 && s < rv.stages.length && !isRowHeld(rv, rows, r)) out.add(rv.stages[s].role)
     }
   }
   return [...out]
@@ -348,7 +527,7 @@ export function rowsAwaiting(field: FieldDefinition, rows: Row[], persona: strin
   if (!rv) return []
   return rows.flatMap((r, i) => {
     const s = rowStage(r, rv)
-    return s >= 0 && s < rv.stages.length && rv.stages[s].role === persona ? [i] : []
+    return s >= 0 && s < rv.stages.length && rv.stages[s].role === persona && !isRowHeld(rv, rows, r) ? [i] : []
   })
 }
 
@@ -356,9 +535,12 @@ export function rowsAwaiting(field: FieldDefinition, rows: Row[], persona: strin
  * Demo data: spreads the rows of a review table over the journey so every state is visible.
  * `state` is the entry's final state. Rows keep their Vendor columns; the reviewers' columns are filled to match.
  */
-export function seedReviewRows(field: FieldDefinition, rows: Row[], state: 'Approved' | 'Submitted' | 'Draft' | 'Sent back', seed: number): Row[] {
+export function seedReviewRows(field: FieldDefinition, rows: Row[], state: 'Approved' | 'Submitted' | 'Draft' | 'Sent back', seed: number, day?: string): Row[] {
   const rv = field.rowReview
   if (!rv) return rows
+  // A dated history for the sample (submitted on `day`, each stage a day later), when a day is given.
+  const at = (d: number) => (day ? new Date(Date.parse(`${day}T09:30:00Z`) + d * 86400000).toISOString() : '')
+  const log = (entries: RowLogEntry[]): Row => (day ? { _log: entries } : {})
   const cols = field.columns ?? []
   const optionsOf = (k: string) => cols.find((c) => c.key === k)?.options ?? []
   const clean = (r: Row): Row => {
@@ -382,7 +564,8 @@ export function seedReviewRows(field: FieldDefinition, rows: Row[], state: 'Appr
   return rows.map((raw, k) => {
     let r = clean(raw)
     if (state === 'Draft' || state === 'Sent back') return r
-    const reachable = state === 'Approved' ? rv.stages.length : k % (rv.stages.length + 1) // Submitted: rows spread over the stages
+    // Submitted: rows spread over the stages; with "whole set" every row is at the same stage.
+    const reachable = state === 'Approved' ? rv.stages.length : rv.wholeSet ? seed % rv.stages.length : k % (rv.stages.length + 1)
     if (state === 'Approved' && k % 4 === 3) {
       // PIC rejects: the row closes straight away.
       const st = rv.stages[0]
@@ -392,11 +575,12 @@ export function seedReviewRows(field: FieldDefinition, rows: Row[], state: 'Appr
         const c = cols.find((x) => x.key === key)
         if (c?.showWhen && matches(c.showWhen, r)) r[key] = 'Not acceptable to MSIL.'
       }
-      return { ...r, _stage: rej?.to === 'Close' ? rv.stages.length : 1, _outcome: 'Rejected', _log: [`${st.role}: ${st.rejectValue}`] }
+      return { ...r, _stage: rej?.to === 'Close' ? rv.stages.length : 1, _outcome: 'Rejected', ...log([{ at: at(0), by: field.enteredBy, action: 'Submitted' }, { at: at(1), by: st.role, action: st.rejectValue, to: rej?.to }]) }
     }
     for (let s = 0; s < reachable; s++) r = accept(r, s, k)
     const stage = state === 'Approved' ? rv.stages.length : reachable
-    return { ...r, _stage: stage, ...(stage >= rv.stages.length ? { _outcome: 'Accepted' } : {}) }
+    const trail: RowLogEntry[] = [{ at: at(0), by: field.enteredBy, action: 'Submitted' }, ...Array.from({ length: reachable }, (_, s) => ({ at: at(s + 1), by: rv.stages[s].role, action: rv.stages[s].acceptValue }))]
+    return { ...r, _stage: stage, ...(stage >= rv.stages.length ? { _outcome: 'Accepted' } : {}), ...log(trail) }
   })
 }
 

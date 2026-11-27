@@ -1,3 +1,4 @@
+import { partIdFor } from '../../mock/partIntakeFields'
 import { Icon as FbIcon } from '../../components/Icon'
 import { Fragment, useMemo, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
@@ -8,12 +9,14 @@ import { PageHeader, Card, Tabs, Button, Modal } from '../../components'
 import { useQAStore } from '../../store/qaStore'
 import { usePersonaStore } from '../../store/personaStore'
 import {
-  getFilteredData, isWorkableByVendor, getPicOn, getReleaseState,
+  getFilteredData, isWorkableByVendor, getPicOn, getReleaseState, reviewPipeline,
   workBucket, bucketTotals, workspaceGroups,
   WORK_BUCKETS, WORK_BUCKET_COLORS, WORK_BUCKET_DESC
 } from '../../engine'
 import type { WorkBucket, FilteredInstance } from '../../engine'
 import { DEMO_TODAY, fmtDate, partInScope, canPersonaEdit } from '../scope'
+import { pointSummary, type PointSummary } from './pointSummary'
+import { TONE_CLASS } from '../../components/ReviewTable'
 import { makeEntryId } from '../../domain'
 import { BulkFillDialog } from '../bulk/BulkFillDialog'
 import { isUpcoming, useUpcomingOnly, UpcomingToggle } from '../upcoming'
@@ -21,6 +24,7 @@ import { hasMyWork } from './workQueue'
 import { ReleasePanel } from './ReleasePanel'
 import { DelayPanel } from '../delay/DelayPanel'
 import { useIsMobile } from '../../hooks/useIsMobile'
+import { LatestFirst } from '../../components/LatestFirst'
 import { useApprovalRows } from './approvalRows'
 import type { ApprovalRow, ApprovalType } from './approvalRows'
 import { PartDetailDrawer } from '../workspace/PartDetailDrawer'
@@ -67,6 +71,17 @@ const STATUS_STYLE: Record<string, string> = {
 }
 const fmtDateTime = (iso?: string) => (iso ? fmtDate(iso.slice(0, 10)) : '—')
 
+/**
+ * The flow flag (client point 167): an item that came back before shows how often — "Resubmitted · flow 3" on the
+ * reviewer's side, "Returned ×2" on the filler's — so first submissions and responses to a send-back are told apart.
+ */
+function FlowFlag({ r }: { r: ApprovalRow }) {
+  if (!r.returns) return r.mode === 'approve' && r.type === 'Data Validation' ? <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">First submission</span> : null
+  return r.mode === 'approve'
+    ? <span className="rounded bg-[#fff7ed] px-1.5 py-0.5 text-[10px] font-semibold text-[#c2410c]" title={`Sent back ${r.returns} time${r.returns === 1 ? '' : 's'} before`}>Resubmitted · flow {r.returns + 1}</span>
+    : <span className="rounded bg-[#fef2f2] px-1.5 py-0.5 text-[10px] font-semibold text-[#b91c1c]" title={`Returned ${r.returns} time${r.returns === 1 ? '' : 's'}`}>Returned ×{r.returns}</span>
+}
+
 /** One item rendered as a card (the worklist card look), with the My Approvals fields + Department. */
 function ApprovalCard({
   r, selected, onToggle, onOpen, onApprove, onSendBack
@@ -91,9 +106,14 @@ function ApprovalCard({
           <div className="flex flex-wrap items-center gap-2">
             <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${APPROVAL_TYPE_STYLE[r.type]}`}>{r.type}</span>
             {r.statusLabel && <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${STATUS_STYLE[r.statusLabel] ?? 'bg-slate-100 text-slate-700'}`}>{r.statusLabel}</span>}
+            <FlowFlag r={r} />
             <span className="rounded bg-secondary px-1.5 py-0.5 text-[10px] font-medium text-primary">{r.trial}</span>
           </div>
           <h3 className="mt-1 text-[14px] font-semibold text-[var(--color-text)]">{r.title}</h3>
+          {r.mode === 'enter' && !!r.returns && (r.lastReturn || r.due) && (
+            // Returned work: what to correct and by when (client point 162).
+            <p className="mt-1 text-[11px] text-[#92400e]">{r.lastReturn ? `“${r.lastReturn}”` : ''}{r.lastReturn && r.due ? ' · ' : ''}{r.due ? `Due ${fmtDate(r.due)}` : ''}</p>
+          )}
           <div className="mt-1 grid grid-cols-2 gap-x-6 gap-y-0.5 text-[11px] text-[var(--color-muted)] sm:grid-cols-3 lg:grid-cols-6">
             <span><span className="text-[var(--color-muted)]">Part </span><span className="font-mono text-[var(--color-text)]">{r.partNo}</span></span>
             <span><span className="text-[var(--color-muted)]">Vendor </span><span className="text-[var(--color-text)]">{r.vendorCode} · {r.vendorName}</span></span>
@@ -144,6 +164,7 @@ function ApprovalTable({
               <th className={th}>Model</th>
               <th className={th}>Dept</th>
               <th className={th}>Trial</th>
+              <th className={th} title="Submission the item is on: 1 = first, 2 = after one send-back …">Flow</th>
               <th className={th}>{rows.some((r) => r.mode === 'enter') ? 'Updated / submitted' : 'Submitted'} by</th>
               <th className={th}>On</th>
               <th className={`${th} text-right`}>Actions</th>
@@ -180,6 +201,7 @@ function ApprovalTable({
                   <td className="px-3 py-2.5">{r.model}</td>
                   <td className="px-3 py-2.5">{r.department}</td>
                   <td className="px-3 py-2.5"><span className="whitespace-nowrap rounded bg-secondary px-1.5 py-0.5 text-[10px] font-medium text-primary">{r.trial}</span></td>
+                  <td className="whitespace-nowrap px-3 py-2.5">{(r.returns ?? 0) + 1} {r.returns ? <FlowFlag r={r} /> : null}{r.mode === 'enter' && r.due && r.returns ? <div className="text-[10px] text-[#92400e]">Due {fmtDate(r.due)}</div> : null}</td>
                   <td className="px-3 py-2.5">{r.submittedByName || r.submittedByRole || '—'}</td>
                   <td className="whitespace-nowrap px-3 py-2.5 text-[var(--color-muted)]">{fmtDateTime(r.submittedOn)}</td>
                   <td className="px-3 py-2.5 text-right" onClick={(e) => e.stopPropagation()}>
@@ -264,7 +286,7 @@ function ApprovalsPanel({ filters, filterBar }: { filters: WorkFilters; filterBa
   }, [filtered, sortKey, sortDir])
   const { activities, templateRows, transitionEntryState, advanceDeviation, decideDelayReasons, updateAction } = useQAStore()
   const { currentPersona } = usePersonaStore()
-  const [segment, setSegment] = useState<'all' | 'enter' | 'approve'>('all')
+  const [segment, setSegment] = useState<'all' | 'enter' | 'approve' | 'returned'>('all')
   const [viewMode, setViewMode] = useViewMode('worklist')
   const [picked, setPicked] = useState<Set<string>>(new Set())
   const [notice, setNotice] = useState('')
@@ -277,7 +299,9 @@ function ApprovalsPanel({ filters, filterBar }: { filters: WorkFilters; filterBa
 
   const enterRows = rows.filter((r) => r.mode === 'enter')
   const approveRows = rows.filter((r) => r.mode === 'approve')
-  const shown = segment === 'enter' ? enterRows : segment === 'approve' ? approveRows : rows
+  // Returned to me (vendor / filler) or resubmitted after a send-back (reviewer): client points 162 and 167.
+  const returnedRows = rows.filter((r) => (r.returns ?? 0) > 0)
+  const shown = segment === 'enter' ? enterRows : segment === 'approve' ? approveRows : segment === 'returned' ? returnedRows : rows
 
   const keys = useMemo(() => new Set(approveRows.map((r) => r.key)), [approveRows])
   const selected = useMemo(() => new Set([...picked].filter((k) => keys.has(k))), [picked, keys])
@@ -322,11 +346,12 @@ function ApprovalsPanel({ filters, filterBar }: { filters: WorkFilters; filterBa
         <div className="flex-none">
           <Tabs
             activeId={segment}
-            onChange={(id) => { setSegment(id as 'all' | 'enter' | 'approve'); setPicked(new Set()) }}
+            onChange={(id) => { setSegment(id as 'all' | 'enter' | 'approve' | 'returned'); setPicked(new Set()) }}
             items={[
               { id: 'all', label: 'All', badge: rows.length || undefined },
               { id: 'enter', label: 'To enter', badge: enterRows.length || undefined },
-              { id: 'approve', label: 'To approve', badge: approveRows.length || undefined }
+              { id: 'approve', label: 'To approve', badge: approveRows.length || undefined },
+              { id: 'returned', label: currentPersona === 'Vendor' ? 'Returned by MSIL' : 'Resubmitted / returned', badge: returnedRows.length || undefined }
             ]}
           />
         </div>
@@ -503,11 +528,85 @@ function KpiCard({ title, value, color, icon, onClick }: { title: string; value:
   )
 }
 
+interface WorkflowItem { partNo: string; partName: string; activity: string; rowId: string; points: number }
+/** "Approval workflow": per reviewer role, items pending its approval and items it rejected / sent back (click to list). */
+function ApprovalWorkflow({ workflow }: { workflow: { role: string; pending: WorkflowItem[]; returned: WorkflowItem[] }[] }) {
+  const [open, setOpen] = useState<string | null>(null)
+  const tiles = workflow.flatMap((w) => [
+    { id: `${w.role}-p`, title: `Pending for ${w.role} approval`, items: w.pending, color: '#2563eb' },
+    { id: `${w.role}-r`, title: `Rejected / sent back by ${w.role}`, items: w.returned, color: '#dc2626' }
+  ])
+  const sel = tiles.find((t) => t.id === open)
+  return (
+    <ExportSection id="mw-ov-workflow" label="Overview – approval workflow"><section className="epmp-card mb-4 px-5 py-3" data-testid="approval-workflow">
+      <h3 className="mb-2 text-[14px] font-semibold text-[var(--color-text)]">Approval workflow</h3>
+      <div className="grid grid-cols-2 gap-2 lg:grid-cols-6">
+        {tiles.map((t) => (
+          <button key={t.id} type="button" onClick={() => setOpen(open === t.id ? null : t.id)} aria-pressed={open === t.id}
+            className={`rounded-lg border border-[var(--color-border)] px-3 py-2 text-left ${open === t.id ? 'ring-2 ring-[#bfdbfe]' : 'hover:bg-[var(--color-surface)]'}`}>
+            <div className="text-[11px] text-[var(--color-muted)]">{t.title}</div>
+            <div className="text-[20px] font-bold" style={{ color: t.color }}>{t.items.length}</div>
+            <div className="text-[10px] text-[var(--color-muted)]">{t.items.reduce((n, x) => n + x.points, 0)} points</div>
+          </button>
+        ))}
+      </div>
+      {sel && (
+        <ul className="mt-2 divide-y divide-[var(--color-border)] text-[12px]">
+          {sel.items.length === 0 ? <li className="py-2 text-[var(--color-muted)]">None.</li> : sel.items.map((x) => (
+            <li key={`${x.rowId}-${x.partNo}`} className="flex justify-between gap-3 py-1.5">
+              <span><span className="font-mono">{x.partNo}</span> · {x.partName} — {x.activity}</span>
+              <span className="text-[var(--color-muted)]">{x.points} point{x.points === 1 ? '' : 's'}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section></ExportSection>
+  )
+}
+
+/** Points closed one by one (live closure): where they stand today, and how many closed on time — per vendor for MSIL. */
+function PointsPanel({ points, byVendor }: { points: PointSummary; byVendor: boolean }) {
+  const pct = (a: number, b: number) => (a + b ? `${Math.round((a / (a + b)) * 100)}%` : '—')
+  const open = points.counts.filter((c) => !c.closed)
+  return (
+    <ExportSection id="mw-ov-points" label="Overview – points"><section className="epmp-card mb-4 px-5 py-3" data-testid="points-panel">
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        <h3 className="text-[14px] font-semibold text-[var(--color-text)]">Points</h3>
+        <span className="text-[12px] text-[var(--color-muted)]">each point against its own timeline, live</span>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        {open.map((c) => (
+          <span key={c.status} className={`rounded-full px-2.5 py-1 text-[12px] font-medium ${TONE_CLASS[c.tone]}`} data-testid={`points-${c.status}`}>{c.status} <span className="font-bold">{c.n}</span></span>
+        ))}
+        <span className="ml-auto text-[12px] text-[var(--color-text)]" data-testid="points-on-time">Closed on time <span className="font-bold">{pct(points.onTime, points.late)}</span> <span className="text-[var(--color-muted)]">({points.onTime} of {points.onTime + points.late})</span></span>
+      </div>
+      {byVendor && points.byVendor.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 border-t border-[var(--color-border)] pt-2 text-[12px]" data-testid="points-by-vendor">
+          {points.byVendor.map((v) => (
+            <span key={v.vendor}>{v.vendor}: <span className="font-semibold">{pct(v.onTime, v.late)}</span> on time <span className="text-[var(--color-muted)]">({v.onTime}/{v.onTime + v.late})</span></span>
+          ))}
+        </div>
+      )}
+    </section></ExportSection>
+  )
+}
+
 /** Overview: key KPIs, the priority actions that need the role now, and an activity snapshot. No full worklist/charts. */
 function OverviewTab({
-  totals, pendingRelease, awaitingAck, returned, delayReviews, onGo
+  totals, pendingRelease, awaitingAck, returned, delayReviews, onGo, showDeviation, deviations, workflow, atRisk, points, byVendor
 }: {
+  /** Points / reasons by status (FieldDefinition.rowStatus), with on-time against their timelines. */
+  points: PointSummary
+  /** MSIL roles: on-time per vendor. */
+  byVendor: boolean
+  workflow: { role: string; pending: WorkflowItem[]; returned: WorkflowItem[] }[]
+  /** Activities at risk from a cascading delay (client point 183). */
+  atRisk: { partNo: string; partName: string; activity: string; milestone: string; days: number; from: string; source: string }[]
   totals: Record<WorkBucket, number>
+  /** Deviations by stage (client point 166): to be raised, approval pending, and all that need one. */
+  deviations: { toRaise: number; approvalPending: number; total: number }
+  /** MSIL roles see the "Deviation pending" count. */
+  showDeviation: boolean
   pendingRelease: number
   awaitingAck: number
   returned: number
@@ -518,20 +617,40 @@ function OverviewTab({
   if (pendingRelease > 0) priorities.push({ title: `${pendingRelease} part${pendingRelease === 1 ? '' : 's'} pending vendor release`, sub: 'Review and release', n: pendingRelease })
   if (delayReviews > 0) priorities.push({ title: `${delayReviews} vendor delay reason${delayReviews === 1 ? '' : 's'}`, sub: 'Awaiting your review', n: delayReviews })
   if (returned > 0) priorities.push({ title: `${returned} returned part${returned === 1 ? '' : 's'}`, sub: 'Sent back by the vendor', n: returned })
+  const devPending = showDeviation ? totals['Deviation pending'] : 0
+  if (devPending > 0) priorities.push({ title: `${devPending} deviation${devPending === 1 ? '' : 's'} pending`, sub: 'Beyond MRD: enter the E-Doc number and set Deviation raised to Yes', n: devPending })
 
   return (
     <div className="flex min-h-0 flex-col" style={{ maxHeight: 'calc(100vh - 180px)' }}>
       {/* Frozen top: KPIs + snapshot stay put; only Priority actions below scrolls. */}
       <div className="flex-none">
       {/* Key KPIs */}
-      <ExportSection id="mw-ov-kpis" label="Overview – key metrics" className="mb-4 grid grid-cols-2 gap-2.5 lg:grid-cols-3 xl:grid-cols-6">
+      <ExportSection id="mw-ov-kpis" label="Overview – key metrics" className="mb-4 grid grid-cols-2 gap-2.5 lg:grid-cols-4 xl:grid-cols-5">
         <KpiCard title="Pending release" value={pendingRelease} color="#d97706" icon="reply" onClick={() => onGo('actions', { focus: 'release' })} />
         <KpiCard title="Awaiting acknowledgement" value={awaitingAck} color="#2563eb" icon="clipboard" onClick={() => onGo('actions', { focus: 'release' })} />
         <KpiCard title="Returned by vendor" value={returned} color="#dc2626" icon="undo" onClick={() => onGo('actions', { focus: 'release' })} />
         <KpiCard title="Delay reviews" value={delayReviews} color="#2563eb" icon="clipboard-list" onClick={() => onGo('actions', { focus: 'delay' })} />
         <KpiCard title="Delayed activities" value={totals.Delayed} color="#d97706" icon="calendar-month" onClick={() => onGo('insights', { bucket: 'Delayed' })} />
         <KpiCard title="NG / Rework" value={totals.NG} color="#dc2626" icon="exclamation-circle" onClick={() => onGo('insights', { bucket: 'NG' })} />
+        <KpiCard title="Activities at risk" value={atRisk.length} color="#ea580c" icon="shuffle" onClick={() => document.getElementById('mw-at-risk')?.scrollIntoView({ behavior: 'smooth', block: 'center' })} />
+        {showDeviation && <KpiCard title="Deviation pending to be raised" value={deviations.toRaise} color="#b45309" icon="lock" onClick={() => onGo('insights', { bucket: 'Deviation pending' })} />}
+        {showDeviation && <KpiCard title="Deviation approval pending" value={deviations.approvalPending} color="#d97706" icon="clipboard" onClick={() => onGo('insights', { bucket: 'Deviation pending' })} />}
+        {showDeviation && <KpiCard title="Total deviations" value={deviations.total} color="#6b7280" icon="clipboard-list" onClick={() => onGo('insights', { bucket: 'Deviation pending' })} />}
       </ExportSection>
+
+      {points.counts.length > 0 && <PointsPanel points={points} byVendor={byVendor} />}
+      {workflow.length > 0 && <ApprovalWorkflow workflow={workflow} />}
+      {atRisk.length > 0 && (
+        <ExportSection id="mw-ov-risk" label="Overview – activities at risk"><section id="mw-at-risk" className="epmp-card mb-4 px-5 py-3" data-testid="at-risk">
+          <h3 className="mb-1 text-[14px] font-semibold text-[var(--color-text)]">Activities at risk <span className="text-[12px] font-normal text-[var(--color-muted)]">— a late step upstream pushes them</span></h3>
+          <LatestFirst items={[...atRisk].reverse()} show={4} className="divide-y divide-[var(--color-border)] text-[12px]" render={(x) => (
+            <div className="flex justify-between gap-3 py-1.5">
+              <span><span className="font-mono">{x.partNo}</span> · {x.partName} — <span className="font-medium">{x.activity}</span> <span className="text-[var(--color-muted)]">({x.milestone})</span></span>
+              <span className="text-[#9a3412]">{x.source !== x.activity ? `${x.source}: ` : ''}{x.from} +{x.days} day{x.days === 1 ? '' : 's'}</span>
+            </div>
+          )} />
+        </section></ExportSection>
+      )}
 
       {/* Activity snapshot */}
       <ExportSection id="mw-ov-snapshot" label="Overview – activity snapshot"><section className="epmp-card mb-4 px-5 py-3">
@@ -637,8 +756,10 @@ export function MyWorkPage() {
     status: '', partNo: '', partName: '', model: '', department: '', vendorName: '', milestoneId: '', activity: '', planned: ''
   })
 
-  // Every in-scope instance (before filters).
-  const allInstances = useMemo(
+  // Workspace buckets for this role ("Deviation pending" is MSIL-only).
+  const buckets = currentPersona === 'Vendor' ? WORK_BUCKETS.filter((b) => b !== 'Deviation pending') : WORK_BUCKETS
+  // Every in-scope instance (before filters), whatever its dates.
+  const scopedInstances = useMemo(
     () =>
       getFilteredData(
         entries, activities, parts, templateRows, models,
@@ -648,10 +769,12 @@ export function MyWorkPage() {
         .filter((i) => partInScope(i.part, currentPersona))
         .filter((i) => currentPersona !== 'Vendor' || isWorkableByVendor(i.part.partNo, partReleases, partAcks))
         .filter((i) => !i.notApplicable)
-        // PIC default: only activities due or starting in the next 30 days (the checkbox turns this off).
-        .filter((i) => !upcomingOnly || isUpcoming(i.dates)),
-    [entries, activities, parts, templateRows, models, currentPersona, partReleases, partAcks, upcomingOnly]
+        // Deviations are MSIL-only: the vendor never sees "Deviation pending".
+        .map((i) => (currentPersona === 'Vendor' && i.deviationPending ? { ...i, deviationPending: false } : i)),
+    [entries, activities, parts, templateRows, models, currentPersona, partReleases, partAcks]
   )
+  // PIC default: only activities due or starting in the next 30 days (the checkbox turns this off); a pending deviation always shows.
+  const allInstances = useMemo(() => scopedInstances.filter((i) => !upcomingOnly || isUpcoming(i.dates) || i.deviationPending), [scopedInstances, upcomingOnly])
 
   // Filter option lists (stable across selections).
   const opt = (vals: string[]) => Array.from(new Set(vals.filter(Boolean))).sort()
@@ -675,7 +798,7 @@ export function MyWorkPage() {
   )
   const picOptions = useMemo<LabeledOption[]>(
     () => uniqBy(allInstances, (i) => getPicOn(i.part, picAssignments, DEMO_TODAY).name)
-      .map((i) => { const name = getPicOn(i.part, picAssignments, DEMO_TODAY).name; const sid = i.part.attrs?.qa_pic_staff_id; return { value: name, label: sid ? `${sid}: ${name}` : name } })
+      .map((i) => { const name = getPicOn(i.part, picAssignments, DEMO_TODAY).name; const sid = partIdFor('pic', i.part.attrs); return { value: name, label: sid ? `${sid}: ${name}` : name } })
       .sort((a, b) => a.label.localeCompare(b.label)),
     [allInstances, picAssignments]
   )
@@ -689,9 +812,7 @@ export function MyWorkPage() {
   const inSel = (sel: string[], v: string) => sel.length === 0 || sel.includes(v)
 
   // Apply the filters.
-  const instances = useMemo(
-    () =>
-      allInstances.filter((i) => {
+  const passes = (i: (typeof scopedInstances)[number]) => {
         if (!inSel(fModel, i.part.model)) return false
         if (!inSel(fDept, i.part.department || 'Other')) return false
         if (!inSel(fMilestone, i.row.milestoneId)) return false
@@ -701,12 +822,38 @@ export function MyWorkPage() {
         if (!inSel(fActivity, i.activity.name)) return false
         if (!inSel(fStatus, workBucket(i) ?? '')) return false
         return true
-      }),
-    [allInstances, fModel, fDept, fMilestone, fVendorCode, fPic, fPartNo, fActivity, fStatus, picAssignments]
-  )
+  }
+  const instances = useMemo(() => allInstances.filter(passes), [allInstances, fModel, fDept, fMilestone, fVendorCode, fPic, fPartNo, fActivity, fStatus, picAssignments]) // eslint-disable-line react-hooks/exhaustive-deps
+  // Points count whatever the 30-day window: an overdue point matters even when its activity's dates are further out.
+  const pointInstances = useMemo(() => scopedInstances.filter(passes), [scopedInstances, fModel, fDept, fMilestone, fVendorCode, fPic, fPartNo, fActivity, fStatus, picAssignments]) // eslint-disable-line react-hooks/exhaustive-deps
 
   // Workspace rollups.
   const totals = useMemo(() => bucketTotals(instances), [instances])
+  // Approval workflow (client point 171): per reviewer role of a multi-level point review (e.g. SOR: PIC → SIC → DPM),
+  // the items pending that role and the items it sent back, with the activities behind each count.
+  const workflow = useMemo(() => {
+    const byRole = new Map<string, { pending: WorkflowItem[]; returned: WorkflowItem[] }>()
+    for (const i of instances) {
+      if (!i.entry) continue
+      for (const f of i.activity.fields) {
+        if (!f.rowReview || f.rowReview.stages.length < 2) continue
+        for (const s of reviewPipeline(f, i.entry.values?.[f.key])) {
+          const slot = byRole.get(s.role) ?? { pending: [], returned: [] }
+          const item = { partNo: i.part.partNo, partName: i.part.partName, activity: i.activity.name, rowId: i.row.id }
+          if (s.pending) slot.pending.push({ ...item, points: s.pending })
+          if (s.returned) slot.returned.push({ ...item, points: s.returned })
+          byRole.set(s.role, slot)
+        }
+      }
+    }
+    return [...byRole.entries()].map(([role, v]) => ({ role, ...v }))
+  }, [instances])
+  const points = useMemo(() => pointSummary(pointInstances, DEMO_TODAY), [pointInstances])
+  const deviations = useMemo(() => ({
+    toRaise: instances.filter((i) => i.deviationStage === 'toRaise').length,
+    approvalPending: instances.filter((i) => i.deviationStage === 'approvalPending').length,
+    total: instances.filter((i) => i.deviationStage && i.deviationStage !== 'notApplicable').length
+  }), [instances])
   const groups = useMemo(() => workspaceGroups(instances, groupDim), [instances, groupDim])
 
   // Value shown/sorted/filtered for a given column of an instance.
@@ -844,7 +991,7 @@ export function MyWorkPage() {
           pic={fPic} setPic={setFPic} picOptions={picOptions}
           partNo={fPartNo} setPartNo={setFPartNo} partOptions={partOptions}
           activity={fActivity} setActivity={setFActivity} activityOptions={activityOptions}
-          status={fStatus} setStatus={setFStatus} statusOptions={[...WORK_BUCKETS]} showStatus
+          status={fStatus} setStatus={setFStatus} statusOptions={[...buckets]} showStatus
           hasFilters={hasFilters} clearFilters={clearFilters}
         />
       </div>
@@ -862,7 +1009,7 @@ export function MyWorkPage() {
               pic={fPic} setPic={setFPic} picOptions={picOptions}
               partNo={fPartNo} setPartNo={setFPartNo} partOptions={partOptions}
               activity={fActivity} setActivity={setFActivity} activityOptions={activityOptions}
-              status={fStatus} setStatus={setFStatus} statusOptions={[...WORK_BUCKETS]}
+              status={fStatus} setStatus={setFStatus} statusOptions={[...buckets]}
               hasFilters={hasFilters} clearFilters={clearFilters}
             />
           }
@@ -870,6 +1017,12 @@ export function MyWorkPage() {
       ) : effectiveView === 'overview' ? (
         <OverviewTab
           totals={totals}
+          showDeviation={currentPersona !== 'Vendor'}
+          deviations={deviations}
+          workflow={currentPersona !== 'Vendor' ? workflow : []}
+          points={points}
+          byVendor={currentPersona !== 'Vendor'}
+          atRisk={instances.filter((i) => i.atRisk).sort((a, b) => b.atRisk!.days - a.atRisk!.days).map((i) => ({ partNo: i.part.partNo, partName: i.part.partName, activity: i.activity.name, milestone: i.row.milestoneId, days: i.atRisk!.days, from: i.atRisk!.from, source: i.atRisk!.activity }))}
           pendingRelease={releaseCounts.pending}
           awaitingAck={releaseCounts.awaitingAck}
           returned={releaseCounts.returned}
@@ -885,8 +1038,8 @@ export function MyWorkPage() {
       ) : (
         <>
           {/* Insights: tiles + performance charts (no transactional tables) */}
-          <ExportSection id="mw-ins-tiles" label="Insights – bucket totals" className="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
-            {WORK_BUCKETS.map((b) => (
+          <ExportSection id="mw-ins-tiles" label="Insights – bucket totals" className="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-5">
+            {buckets.map((b) => (
               <BucketTile
                 key={b} bucket={b} count={totals[b]}
                 active={selectedBucket === b}
@@ -920,7 +1073,7 @@ export function MyWorkPage() {
                       width={Math.min(110, Math.max(48, Math.max(...groups.map((g) => String(g.key).length)) * 6.5 + 12))} />
                     <Tooltip contentStyle={{ fontSize: '11px', borderRadius: '6px' }} />
                     <Legend iconType="circle" iconSize={8} wrapperStyle={{ fontSize: '11px' }} />
-                    {WORK_BUCKETS.map((b) => (
+                    {buckets.map((b) => (
                       <Bar key={b} dataKey={b} name={b} stackId="s" fill={WORK_BUCKET_COLORS[b]}
                         cursor="pointer"
                         onClick={(d: any) => { setSelectedBucket(b); setSelectedGroup(d?.key ?? null) }}>

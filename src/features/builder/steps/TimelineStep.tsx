@@ -84,9 +84,17 @@ export function TimelineStep({ draft, onChange }: Props) {
       </div>
 
       {selected.size === 0 ? (
-        <p className="rounded-lg border border-dashed border-[var(--color-border)] bg-[var(--color-surface)] px-4 py-8 text-center text-xs text-[var(--color-muted)]">
-          Select one or more technical categories to set their MRD − X offsets.
-        </p>
+        <div className="rounded-lg border border-[var(--color-border)] bg-white p-4">
+          <span className="mb-2 block text-[11px] font-semibold uppercase tracking-wide text-[var(--color-muted)]">Planned window (same for every part)</span>
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <span>Start MRD −</span>
+            <input type="number" min={0} value={draft.defaultWindow ? -draft.defaultWindow.startOffset : ''} onChange={(e) => onChange({ defaultWindow: { startOffset: -Math.abs(Number(e.target.value) || 0), endOffset: draft.defaultWindow?.endOffset ?? 0 } })} className="w-20 rounded border border-[var(--color-border)] px-2 py-1" aria-label="Start: days before MRD" />
+            <span>days, end MRD −</span>
+            <input type="number" min={0} value={draft.defaultWindow ? -draft.defaultWindow.endOffset : ''} onChange={(e) => onChange({ defaultWindow: { startOffset: draft.defaultWindow?.startOffset ?? 0, endOffset: -Math.abs(Number(e.target.value) || 0) } })} className="w-20 rounded border border-[var(--color-border)] px-2 py-1" aria-label="End: days before MRD" />
+            <span>days</span>
+          </div>
+          <p className="mt-2 text-xs text-[var(--color-muted)]">Or pick technical categories above for a window per milestone sub-type.</p>
+        </div>
       ) : (
         template.map((entry) => (
           <div key={entry.category} className="rounded-lg border border-[var(--color-border)] bg-white p-4">

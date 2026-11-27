@@ -98,6 +98,10 @@ function newStep(idx: number): ApprovalStep {
 
 export function FlowStep({ draft, onChange }: FlowStepProps) {
   const steps = draft.flow.steps
+  // Who fills the fields decides the template: a Vendor field → Vendor → PIC; PIC fields only → PIC only; none → System.
+  const fills = (r: string) => draft.fields.some((f) => !f.dataOnly && f.source !== 'calculated' && (f.enteredBy === r || (f.columns ?? []).some((c) => c.enteredBy === r && !c.calc)))
+  const recommended = fills('Vendor') ? 'vendor-pic' : fills('PIC') ? 'pic-only' : 'system-only'
+  const inUse = TEMPLATES.find((t) => JSON.stringify(t.flow.steps.map((s) => s.role)) === JSON.stringify(steps.map((s) => s.role)))?.id
 
   function setSteps(next: ApprovalStep[]) {
     const reindexed = next.map((s, i) => ({ ...s, stepIndex: i }))
@@ -147,7 +151,7 @@ export function FlowStep({ draft, onChange }: FlowStepProps) {
 
   return (
     <div className="space-y-6 max-w-3xl">
-      {/* Templates */}
+      {/* Templates: the one that fits who fills the fields is marked */}
       <div>
         <div className="text-sm font-semibold text-[var(--color-text)] mb-2">Quick-start templates</div>
         <div className="grid grid-cols-3 gap-3">
@@ -155,9 +159,9 @@ export function FlowStep({ draft, onChange }: FlowStepProps) {
             <button
               key={tmpl.id}
               onClick={() => applyTemplate(tmpl)}
-              className="text-left border border-[var(--color-border)] rounded p-3 hover:border-[var(--color-accent)] hover:bg-secondary/50 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+              className={`text-left border rounded p-3 hover:border-[var(--color-accent)] hover:bg-secondary/50 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${tmpl.id === recommended ? 'border-[var(--color-accent)] ring-1 ring-[var(--color-accent)]' : 'border-[var(--color-border)]'}`}
             >
-              <div className="text-sm font-medium text-[var(--color-text)] mb-1">{tmpl.label}</div>
+              <div className="text-sm font-medium text-[var(--color-text)] mb-1">{tmpl.label}{tmpl.id === recommended && <span className="ml-2 rounded-full bg-[var(--color-accent)] px-2 py-0.5 text-[10px] font-semibold text-white">{inUse === tmpl.id ? 'In use' : 'Recommended'}</span>}</div>
               <div className="text-xs text-[var(--color-muted)] leading-relaxed">{tmpl.description}</div>
             </button>
           ))}

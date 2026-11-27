@@ -85,9 +85,10 @@ export function DashboardsPage() {
     () => ({
       ...filters,
       section: scope.section ?? filters.section,
-      vendor: scope.vendor ?? filters.vendor
+      vendor: scope.vendor ?? filters.vendor,
+      hideDeviations: currentPersona === 'Vendor' || undefined
     }),
-    [filters, scope.section, scope.vendor]
+    [filters, scope.section, scope.vendor, currentPersona]
   )
 
   // Activities that have at least one template row visible to this persona
@@ -1113,6 +1114,22 @@ export function DashboardsPage() {
             )}
 
             {/* Gauge Field properties */}
+            {activeWidget.type === 'trend' && selectedActivityId !== 'overview' && (
+              // Plan vs actual on two date fields (blank = planned end vs approved, per month).
+              <div className="space-y-1.5">
+                {([['plannedField', 'Planned date field'], ['actualField', 'Actual date field']] as const).map(([k, label]) => (
+                  <div key={k}>
+                    <label className="block text-[10px] font-bold text-[var(--color-muted)] uppercase mb-1">{label}</label>
+                    <select value={activeWidget.props[k] || ''} onChange={(e) => handleUpdateWidgetProps({ [k]: e.target.value || undefined })} aria-label={label}
+                      className="w-full border border-[var(--color-border)] rounded px-2.5 py-1.5 text-xs bg-white text-[var(--color-text)] focus:outline-none">
+                      <option value="">(planned end / approved)</option>
+                      {activity?.fields.filter((f) => f.type === 'date').map((f) => <option key={f.key} value={f.key}>{f.label}</option>)}
+                    </select>
+                  </div>
+                ))}
+              </div>
+            )}
+
             {activeWidget.type === 'gauge' && (
               <div>
                 <label className="block text-[10px] font-bold text-[var(--color-muted)] uppercase mb-1">

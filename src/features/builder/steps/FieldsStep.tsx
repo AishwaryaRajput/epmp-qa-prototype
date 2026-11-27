@@ -18,12 +18,11 @@ import { rowsFromCount } from '../../../engine'
 import type { PersonaId } from '../../../store/personaStore'
 import { PERSONAS } from '../../../store/personaStore'
 import { Button } from '../../../components'
-import { ATTRIBUTE_CATALOGUE } from '../../../mock/attributeCatalogue'
 import { canBeListColumn } from '../../listColumns'
 import { legacyToRules } from '../../../engine'
 import { CalcTableEditor, ConditionEditor, FieldRulesEditor } from './RuleEditors'
 import { ColumnRolesEditor, DeviationFlowEditor, MoreFieldSettings, RowReviewEditor, SumRowsEditor } from './MoreFieldSettings'
-import { DeviationEditor, FieldChecksEditor, GroupReviewsEditor, NotifyEditor, OverrideEditor, ParametersEditor, ReasonRemarkEditor, StageMacroButton } from './ActivityRuleEditors'
+import { DeviationEditor, SendBackWhenEditor, FieldChecksEditor, GroupReviewsEditor, NotifyEditor, OverrideEditor, ParametersEditor, ReasonRemarkEditor, StageMacroButton } from './ActivityRuleEditors'
 
 interface FieldsStepProps {
   draft: BuilderDraft
@@ -107,6 +106,8 @@ const selectCls = 'border border-[var(--color-border)] rounded px-2 py-1 text-xs
 const inputCls  = 'border border-[var(--color-border)] rounded px-2 py-1 text-xs bg-white text-[var(--color-text)] focus:outline-none focus:ring-1 focus:ring-[var(--color-accent)] w-full'
 
 export function FieldsStep({ draft, onChange }: FieldsStepProps) {
+  // The fields each source system can supply (Governance → Master lists → System fields).
+  const attributeCatalogue = useQAStore((s) => s.attributeCatalogue)
   const [expandedKey, setExpandedKey] = useState<string | null>(null)
   const [optionsInput, setOptionsInput] = useState<Record<string, string>>({})
 
@@ -270,7 +271,7 @@ export function FieldsStep({ draft, onChange }: FieldsStepProps) {
                         <td className={tdCls}>
                           {FETCHED_SOURCES.includes(field.source) ? (
                             (() => {
-                              const cat = ATTRIBUTE_CATALOGUE.filter((a) => a.system === field.source)
+                              const cat = attributeCatalogue.filter((a) => a.system === field.source)
                               const picked = (field as any).fetchedAttributeKey ?? ''
                               return (
                                 <select
@@ -492,6 +493,7 @@ export function FieldsStep({ draft, onChange }: FieldsStepProps) {
       <ParametersEditor params={draft.parameters ?? []} onChange={(parameters) => onChange({ parameters })} />
       <GroupReviewsEditor groups={draft.groupReviews ?? []} onChange={(groupReviews) => onChange({ groupReviews })} env={{ fields, params: draft.parameters ?? [] }} />
       <DeviationEditor dev={draft.deviation} onChange={(deviation) => onChange({ deviation })} env={{ fields, params: draft.parameters ?? [] }} />
+      <SendBackWhenEditor value={draft.sendBackWhen} onChange={(sendBackWhen) => onChange({ sendBackWhen })} env={{ fields, params: draft.parameters ?? [] }} />
       <DeviationFlowEditor flow={draft.deviationFlow} onChange={(deviationFlow) => onChange({ deviationFlow })} />
     </div>
   )
@@ -709,9 +711,10 @@ function FieldExpandedOptions({ field, onUpdate, optionsRaw, onOptionsChange, al
   const env = { fields: allFields.filter((f) => f.key !== field.key), params }
   const allRules = [...legacyToRules(field), ...(field.rules ?? [])]
   const lists = useQAStore((s) => s.masterLists)
+  const attributeCatalogue = useQAStore((s) => s.attributeCatalogue)
   const isFetched = FETCHED_SOURCES.includes(field.source)
   const needsOptions = ['dropdown', 'multiSelect'].includes(field.type)
-  const catalogueForSource = ATTRIBUTE_CATALOGUE.filter((a) => a.system === field.source)
+  const catalogueForSource = attributeCatalogue.filter((a) => a.system === field.source)
 
   // Field-level settings every field shares (tables and comparisons too): section, who it is hidden from, change
   // notifications and its show / mandatory / editable rules.
@@ -874,6 +877,7 @@ const COL_TYPES: { value: TableColumn['type']; label: string }[] = [
   { value: 'number', label: 'Number' },
   { value: 'date', label: 'Date' },
   { value: 'dropdown', label: 'Dropdown' },
+  { value: 'file', label: 'File upload' },
 ]
 
 const otherTableLabel = (all: FieldDefinition[], key: string) => all.find((f) => f.key === key)?.label ?? key
@@ -962,6 +966,12 @@ function DerivedRowsEditor({ field, onUpdate, allFields }: { field: FieldDefinit
             </select>
           </div>
         </div>
+      )}
+      {d?.from === 'count' && !countFromNumber && (
+        <label className="flex items-center gap-1.5">
+          <input type="checkbox" checked={!!d.rowsDeletable} onChange={(e) => set({ ...d, rowsDeletable: e.target.checked || undefined })} aria-label="Filler may delete a row" />
+          The filler may delete a row (its count goes down by one; deleted rows stay on record)
+        </label>
       )}
       {d?.from === 'sap' && <p className="text-[var(--color-muted)]">Rows are loaded with the field’s Fetch button (source set to SAP). Columns marked “System” are filled from SAP.</p>}
       {d?.from === 'activity' && (
@@ -1159,7 +1169,7 @@ function TableColumnsEditor({ field, onUpdate, allFields, params = [] }: { field
   return (
     <div className="text-xs">
       <DerivedRowsEditor field={field} onUpdate={onUpdate} allFields={allFields} />
-      <RowReviewEditor field={field} onUpdate={onUpdate} />
+      <RowReviewEditor field={field} onUpdate={onUpdate} allFields={allFields} />
       <div className="mb-1.5 flex items-center justify-between">
         <span className="font-medium text-[var(--color-text)]">Table columns</span>
         <Button variant="secondary" size="sm" onClick={addCol}>+ Add column</Button>
@@ -1210,6 +1220,7 @@ function TableColumnsEditor({ field, onUpdate, allFields, params = [] }: { field
         <span className="font-medium">Only the latest row can be edited</span>
         <span className="text-[var(--color-muted)]">(earlier rows stay as read-only history)</span>
       </label>
+      <RowStatusEditor field={field} onUpdate={onUpdate} />
       <div className="mb-2 space-y-1 text-[11px]">
         <div className="font-medium">Start a new row when (checked on save; empty = never)</div>
         <ConditionEditor value={field.nextRow?.when} onChange={(when) => onUpdate({ nextRow: when ? { ...field.nextRow, when } : undefined })} env={{ fields: allFields, params }} />
@@ -1218,6 +1229,13 @@ function TableColumnsEditor({ field, onUpdate, allFields, params = [] }: { field
             <span>Send the form back with this comment</span>
             <input value={field.nextRow.sendBack ?? ''} onChange={(e) => onUpdate({ nextRow: { ...field.nextRow!, sendBack: e.target.value || undefined } })} placeholder="(do not send back)" className={`${inputCls} w-80`} aria-label="Send back comment for a new row" />
           </label>
+        )}
+        {field.nextRow && (
+          <>
+            <div className="font-medium">Withdraw a started row nobody has filled when this stops holding (empty = never)</div>
+            <ConditionEditor value={field.nextRow.keepWhile} onChange={(keepWhile) => onUpdate({ nextRow: { ...field.nextRow!, keepWhile } })} env={{ fields: allFields, params }} />
+            <CarryEditor field={field} allFields={allFields} params={params} onUpdate={onUpdate} />
+          </>
         )}
       </div>
       <div className="mb-2 flex flex-wrap items-center gap-2 text-[11px]">
@@ -1232,6 +1250,40 @@ function TableColumnsEditor({ field, onUpdate, allFields, params = [] }: { field
           </label>
         ))}
         <span className="text-[var(--color-muted)]">(none ticked = anyone who fills a column)</span>
+      </div>
+      <div className="mb-2 flex flex-wrap items-center gap-3 text-[11px]">
+        <label className="flex items-center gap-1.5">
+          <span className="font-medium">Group rows under a heading per</span>
+          <select value={field.groupRowsBy ?? ''} onChange={(e) => onUpdate({ groupRowsBy: e.target.value || undefined })} className={inputCls} aria-label="Group rows by column">
+            <option value="">— (no grouping)</option>
+            {cols.map((c) => <option key={c.key} value={c.key}>{c.label}</option>)}
+          </select>
+        </label>
+        <label className="flex items-center gap-1.5">
+          <span className="font-medium">Show its rows inside the groups of</span>
+          <select value={field.showUnderGroupsOf ?? ''} onChange={(e) => onUpdate({ showUnderGroupsOf: e.target.value || undefined, groupOffset: e.target.value ? field.groupOffset : undefined })} className={inputCls} aria-label="Show rows inside the groups of table">
+            <option value="">— (shown on its own)</option>
+            {allFields.filter((f) => f.type === 'table' && f.key !== field.key).map((f) => <option key={f.key} value={f.key}>{f.label}</option>)}
+          </select>
+        </label>
+        {field.showUnderGroupsOf && (
+          <label className="flex items-center gap-1.5">
+            <span>row 1 goes in group</span>
+            <input type="number" min={1} value={(field.groupOffset ?? 0) + 1} onChange={(e) => onUpdate({ groupOffset: Math.max(0, (Number(e.target.value) || 1) - 1) || undefined })} className={`${inputCls} w-16`} aria-label="Group of the first row" />
+            <span className="text-[var(--color-muted)]">(row 2 in the next group, and so on; shown at the top of the group)</span>
+          </label>
+        )}
+        {field.showUnderGroupsOf && (
+          <label className="flex items-center gap-1.5">
+            <input type="checkbox" checked={field.compareWith === field.showUnderGroupsOf} onChange={(e) => onUpdate({ compareWith: e.target.checked ? field.showUnderGroupsOf : undefined })} aria-label="Switch to compare with that table's row" />
+            <span>Its role can switch on a side-by-side comparison with that table's row (hidden until switched on)</span>
+          </label>
+        )}
+        <label className="flex items-center gap-1.5">
+          <span className="font-medium">Round titles when its rows are rounds</span>
+          <input value={field.groupTitles?.first ?? ''} onChange={(e) => onUpdate({ groupTitles: e.target.value || field.groupTitles?.next ? { first: e.target.value, next: field.groupTitles?.next ?? '' } : undefined })} placeholder="First, e.g. PPVT" className={`${inputCls} w-32`} aria-label="Title of round 1" />
+          <input value={field.groupTitles?.next ?? ''} onChange={(e) => onUpdate({ groupTitles: e.target.value || field.groupTitles?.first ? { first: field.groupTitles?.first ?? '', next: e.target.value } : undefined })} placeholder="Next, e.g. Re-PPVT {n}" className={`${inputCls} w-40`} aria-label="Title of later rounds" />
+        </label>
       </div>
       {cols.length === 0 ? (
         <div className="rounded border border-dashed border-[var(--color-border)] py-4 text-center text-[var(--color-muted)]">
@@ -1426,6 +1478,14 @@ function TableColumnsEditor({ field, onUpdate, allFields, params = [] }: { field
                           </div>
                           <div className="space-y-1.5 rounded border border-[var(--color-border)] bg-white p-2">
                             <label className="flex items-center gap-1.5 font-semibold text-[var(--color-text)]">
+                              <input type="checkbox" checked={!!c.lockRule} onChange={(e) => updateCol(c.key, { lockRule: e.target.checked ? { op: 'AND', items: [] } : undefined })} aria-label="Read-only on a row when (rule)" />
+                              Read-only on a row when (rule)
+                            </label>
+                            {c.lockRule && <ConditionEditor value={c.lockRule} onChange={(lockRule) => updateCol(c.key, { lockRule })} env={rowEnv} />}
+                            {c.lockRule && <input value={c.lockMessage ?? ''} onChange={(e) => updateCol(c.key, { lockMessage: e.target.value || undefined })} placeholder="Message to the filler while locked (optional)" aria-label="Message while read-only" className="mt-1 w-full rounded border border-[var(--color-border)] px-2 py-1 text-[11px]" />}
+                          </div>
+                          <div className="space-y-1.5 rounded border border-[var(--color-border)] bg-white p-2">
+                            <label className="flex items-center gap-1.5 font-semibold text-[var(--color-text)]">
                               <input type="checkbox" checked={!!c.requiredRule} onChange={(e) => updateCol(c.key, { requiredRule: e.target.checked ? { op: 'AND', items: [] } : undefined })} aria-label="Mandatory on a row when (rule)" />
                               Mandatory on a row when (rule)
                             </label>
@@ -1442,6 +1502,27 @@ function TableColumnsEditor({ field, onUpdate, allFields, params = [] }: { field
                                 <input value={c.warn.message} onChange={(e) => updateCol(c.key, { warn: { ...c.warn!, message: e.target.value } })} placeholder="Tooltip, e.g. Target date is after MRD" className={inputCls} aria-label="Warning tooltip" />
                               </>
                             )}
+                          </div>
+                          <div className="space-y-1.5 rounded border border-[var(--color-border)] bg-white p-2">
+                            <span className="font-semibold text-[var(--color-text)]">Filled by the system when a row is added</span>
+                            <select
+                              value={c.autoFill ? (c.autoFill.from === 'author' ? 'author' : `field:${c.autoFill.key}`) : ''}
+                              onChange={(e) => {
+                                const v = e.target.value
+                                updateCol(c.key, v === 'author' ? { autoFill: { from: 'author' }, enteredBy: 'System' } : v.startsWith('field:') ? { autoFill: { from: 'field', key: v.slice(6) }, enteredBy: 'System' } : { autoFill: undefined })
+                              }}
+                              className={inputCls}
+                              aria-label="Column filled by the system"
+                            >
+                              <option value="">— (typed in)</option>
+                              <option value="author">Who added the row</option>
+                              {allFields.filter((f) => f.type !== 'table').map((f) => <option key={f.key} value={`field:${f.key}`}>Current value of {f.label}</option>)}
+                            </select>
+                            <span className="font-semibold text-[var(--color-text)]">Filled by the role named in column</span>
+                            <select value={c.ownerFrom ?? ''} onChange={(e) => updateCol(c.key, { ownerFrom: e.target.value || undefined })} className={inputCls} aria-label="Cell owner from column">
+                              <option value="">— (the column's owner)</option>
+                              {cols.filter((o) => o.key !== c.key).map((o) => <option key={o.key} value={o.key}>{o.label}</option>)}
+                            </select>
                           </div>
                           <div className="space-y-1.5 rounded border border-[var(--color-border)] bg-white p-2">
                             <span className="font-semibold text-[var(--color-text)]">Header group</span>
@@ -1468,6 +1549,101 @@ function TableColumnsEditor({ field, onUpdate, allFields, params = [] }: { field
         </div>
       )}
       <div className="mt-2"><MoreFieldSettings field={field} onUpdate={onUpdate} allFields={allFields} /></div>
+    </div>
+  )
+}
+
+/** nextRow.carry: starting a row (a new round) copies the open rows of another table into the next round. */
+function CarryEditor({ field, allFields, params, onUpdate }: { field: FieldDefinition; allFields: FieldDefinition[]; params: any[]; onUpdate: (p: Partial<FieldDefinition>) => void }) {
+  const c = field.nextRow?.carry
+  const tables = allFields.filter((f) => f.type === 'table' && f.key !== field.key && !f.derivedRows)
+  const cols = tables.find((t) => t.key === c?.table)?.columns ?? []
+  const set = (carry: NonNullable<NonNullable<FieldDefinition['nextRow']>['carry']> | undefined) => onUpdate({ nextRow: { ...field.nextRow!, carry } })
+  const sel = 'rounded border border-[var(--color-border)] px-1.5 py-0.5 text-[11px]'
+  const colSelect = (value: string | undefined, onChange: (v: string | undefined) => void, label: string, empty: string) => (
+    <select value={value ?? ''} onChange={(e) => onChange(e.target.value || undefined)} className={sel} aria-label={label}>
+      <option value="">{empty}</option>
+      {cols.map((x) => <option key={x.key} value={x.key}>{x.label}</option>)}
+    </select>
+  )
+  return (
+    <div className="mt-2 space-y-1 rounded border border-[var(--color-border)] bg-white p-2">
+      <label className="flex flex-wrap items-center gap-1.5">
+        <span className="font-medium">Carry open rows of</span>
+        <select value={c?.table ?? ''} onChange={(e) => set(e.target.value ? { table: e.target.value, roundColumn: '', keep: [] } : undefined)} className={sel} aria-label="Carry rows of table">
+          <option value="">(nothing)</option>
+          {tables.map((t) => <option key={t.key} value={t.key}>{t.label}</option>)}
+        </select>
+        <span className="text-[var(--color-muted)]">into the next round when a row starts (e.g. NG points not closed)</span>
+      </label>
+      {c && (
+        <>
+          <label className="flex flex-wrap items-center gap-1.5">Round column {colSelect(c.roundColumn, (v) => set({ ...c, roundColumn: v ?? '' }), 'Carry round column', '(choose)')}
+            · write the round it came from into {colSelect(c.fromColumn, (v) => set({ ...c, fromColumn: v }), 'Carry from column', '(none)')}</label>
+          <div className="flex flex-wrap items-center gap-2"><span>Copy</span>
+            {cols.map((x) => (
+              <label key={x.key} className="flex items-center gap-1">
+                <input type="checkbox" checked={c.keep.includes(x.key)} onChange={(e) => set({ ...c, keep: e.target.checked ? [...c.keep, x.key] : c.keep.filter((k) => k !== x.key) })} aria-label={`Carry copies ${x.label}`} />{x.label}
+              </label>
+            ))}
+          </div>
+          <div className="space-y-1">
+            <div>Also write into the carried row (first filled of the chosen columns, e.g. its timeline to meet):</div>
+            {(c.copy ?? []).map((m, i) => (
+              <div key={i} className="flex flex-wrap items-center gap-1.5">
+                {colSelect(m.to, (v) => set({ ...c, copy: (c.copy ?? []).map((x, j) => (j === i ? { ...x, to: v ?? '' } : x)) }), `Carry copy ${i + 1} into`, '(column)')}
+                <span>←</span>
+                {colSelect(m.from[0], (v) => set({ ...c, copy: (c.copy ?? []).map((x, j) => (j === i ? { ...x, from: [v ?? '', ...x.from.slice(1)].filter(Boolean) } : x)) }), `Carry copy ${i + 1} from`, '(column)')}
+                <span>else</span>
+                {colSelect(m.from[1], (v) => set({ ...c, copy: (c.copy ?? []).map((x, j) => (j === i ? { ...x, from: [x.from[0] ?? '', v ?? ''].filter(Boolean) } : x)) }), `Carry copy ${i + 1} fallback`, '(none)')}
+                <button type="button" onClick={() => set({ ...c, copy: (c.copy ?? []).filter((_, j) => j !== i) })} className="text-rose-600 hover:underline">remove</button>
+              </div>
+            ))}
+            <button type="button" onClick={() => set({ ...c, copy: [...(c.copy ?? []), { to: '', from: [] }] })} className="text-[var(--color-primary)] hover:underline">+ Copy a cell into the carried row</button>
+          </div>
+          <div>Carry a row only when (row values; empty = every row of the round):</div>
+          <ConditionEditor value={c.when} onChange={(when) => set({ ...c, when })} env={{ fields: [...allFields, ...cols.map((x) => ({ key: x.key, label: x.label, type: x.type, options: x.options } as FieldDefinition))], params }} />
+        </>
+      )}
+    </div>
+  )
+}
+
+/** FieldDefinition.rowStatus: the status column shown as a coloured chip, counted per round and on My Work. */
+function RowStatusEditor({ field, onUpdate }: { field: FieldDefinition; onUpdate: (p: Partial<FieldDefinition>) => void }) {
+  const rs = field.rowStatus
+  const cols = (field.columns ?? []).filter((c) => c.type === 'dropdown' || c.type === 'text')
+  const col = cols.find((c) => c.key === rs?.column)
+  const values = col?.options ?? []
+  const sel = 'rounded border border-[var(--color-border)] px-1.5 py-0.5 text-[11px]'
+  const set = (p: Partial<NonNullable<FieldDefinition['rowStatus']>>) => onUpdate({ rowStatus: { ...(rs ?? { column: '' }), ...p } })
+  return (
+    <div className="mb-2 space-y-1 text-[11px]">
+      <label className="flex flex-wrap items-center gap-1.5">
+        <span className="font-medium">Row status column</span>
+        <select value={rs?.column ?? ''} onChange={(e) => onUpdate({ rowStatus: e.target.value ? { ...(rs ?? {}), column: e.target.value } : undefined })} className={sel} aria-label="Row status column">
+          <option value="">(none)</option>
+          {cols.map((c) => <option key={c.key} value={c.key}>{c.label}</option>)}
+        </select>
+        <span className="text-[var(--color-muted)]">(a coloured chip per row, counted in each round's header and on My Work)</span>
+      </label>
+      {rs && values.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          {values.map((v) => (
+            <label key={v} className="flex items-center gap-1">{v}
+              <select value={rs.tones?.[v] ?? 'neutral'} onChange={(e) => set({ tones: { ...(rs.tones ?? {}), [v]: e.target.value as 'neutral' } })} className={sel} aria-label={`Colour of ${v}`}>
+                {['neutral', 'accent', 'success', 'warning', 'danger'].map((t) => <option key={t} value={t}>{t}</option>)}
+              </select>
+            </label>
+          ))}
+          <label className="flex items-center gap-1">On time =
+            <select value={rs.onTime ?? ''} onChange={(e) => set({ onTime: e.target.value || undefined })} className={sel} aria-label="On-time status value"><option value="">(none)</option>{values.map((v) => <option key={v}>{v}</option>)}</select>
+          </label>
+          <label className="flex items-center gap-1">Late =
+            <select value={rs.late ?? ''} onChange={(e) => set({ late: e.target.value || undefined })} className={sel} aria-label="Late status value"><option value="">(none)</option>{values.map((v) => <option key={v}>{v}</option>)}</select>
+          </label>
+        </div>
+      )}
     </div>
   )
 }

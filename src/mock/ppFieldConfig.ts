@@ -6,11 +6,11 @@
  * ENOVIA), editableBy Vendor|PIC → `by`, visibleWhen → `rules` (hide when the controlling value is not met),
  * repeating groups → `table` fields.
  */
-import type { ConditionNode, FieldDefinition, TestScenario, CalcSpec, ConditionalRule, DerivedRows, FieldOverride, FieldRule, NotifyOnChange, ReasonRemarkConfig, ActivityParameter, GroupReview, DeviationTrigger, PivotSummaryConfig, RowReview, ValidationRule, FieldSource, FieldType, TableColumn, TimelineTemplateEntry } from '../domain'
+import type { ActivityDefinition, ConditionNode, FieldDefinition, TestScenario, CalcSpec, ConditionalRule, DerivedRows, FieldOverride, FieldRule, NotifyOnChange, ReasonRemarkConfig, ActivityParameter, GroupReview, DeviationTrigger, PivotSummaryConfig, RowReview, ValidationRule, FieldSource, FieldType, TableColumn, TimelineTemplateEntry } from '../domain'
 import type { PersonaId } from '../store/personaStore'
-import { MPP1_CONFIG, PP9_CONFIG } from './ppRuleConfig'
+import { MPP1_CONFIG, PP9_CONFIG, CARRIED_ROW, NEEDS_PLAN_ROW, HOST_NOT_WAITING, HOST_WAITS, HOST_WAITS_MSG, POINT_ROW_STATUS, closureCalcs, closureCols, liveCopy, pointCols, pointStage, unsettledRow } from './ppRuleConfig'
 import { EPMP_ACTIVITIES } from './epmpFields'
-import { AND, MRD, OR, TODAY, anyRow, blank, eq, filled, gt, lt, F, K, ne, val } from '../domain/ruleDsl'
+import { AND, MRD, OR, TODAY, anyRow, blank, eq, filled, gt, le, lt, F, K, ne, val } from '../domain/ruleDsl'
 
 export interface PpFieldSpec {
   k: string
@@ -55,8 +55,18 @@ export interface PpFieldSpec {
   edocFrom?: string
   /** Table: start a new row when … (FieldDefinition.nextRow). */
   nextRow?: FieldDefinition['nextRow']
+  rowStatus?: FieldDefinition['rowStatus']
   /** Table: only the latest row can be edited. */
   lockEarlierRows?: boolean
+  /** Table: rows under a heading per value of this column (FieldDefinition.groupRowsBy). */
+  groupRowsBy?: string
+  /** Table: rows shown inside the groups of that table (FieldDefinition.showUnderGroupsOf / groupOffset). */
+  showUnderGroupsOf?: string
+  groupOffset?: number
+  /** Table whose rows are rounds: card titles (FieldDefinition.groupTitles). */
+  groupTitles?: { first: string; next: string }
+  /** Table shown inside another's rounds: the "Vendor | own values" switch (FieldDefinition.compareWith). */
+  compareWith?: string
   /** Vendor can see this field (read-only) even though they do not enter it. */
   vendor?: boolean
   /** Planned / hidden from form (FieldDefinition.hiddenFromForm). */
@@ -84,6 +94,8 @@ export interface PpActivityConfig {
   fields?: PpFieldSpec[]
   /** Sum-matching validation rules. */
   validationRules?: ValidationRule[]
+  /** Cascading delay steps and downstream activities (ActivityDefinition.cascade). */
+  cascade?: ActivityDefinition['cascade']
   /** Allow the vendor to give a planned timeline for the activity. */
   vendorTimeline?: boolean
   /** PIC can mark a submission NG; resubmission rounds are tracked. */
@@ -95,6 +107,11 @@ export interface PpActivityConfig {
   parameters?: ActivityParameter[]
   groupReviews?: GroupReview[]
   deviation?: DeviationTrigger
+  /** Send a submitted form back to the vendor when … (ActivityDefinition.sendBackWhen). */
+  sendBackWhen?: { when: ConditionNode; comment: string }
+  /** Approve only while … (ActivityDefinition.approveWhen). */
+  approveWhen?: ConditionNode
+  approveHint?: string
   testScenarios?: TestScenario[]
   /** false = the generic "Reason for delay" pop-up is off (the activity has its own delay-reason field). */
   delayPopup?: boolean
@@ -115,10 +132,10 @@ const onlyWhen = (key: string, value: string): ConditionalRule => ({
 // ── PP01 · Parts drawing confirmation in IBOM (PIC edits everything; Vendor read-only) ──────────────
 const YES = onlyWhen('drawing_applicability', 'Y')
 const PP1: PpFieldSpec[] = [
-  { k: 'drawing_applicability', l: 'Drawing applicability', t: 'yesNo', by: 'PIC' },
-  { k: 'spec_drawing_availability', l: 'Spec drawing availability', t: 'dropdown', o: ['Available', 'Not Available'], by: 'PIC', src: 'mapping', dash: true, list: true, rules: [YES] },
-  { k: 'final_drawing_availability', l: 'Final drawing availability', t: 'dropdown', o: ['Available', 'Not Available'], by: 'PIC', src: 'mapping', rules: [YES] },
-  { k: 'part_classification', l: 'Part classification', t: 'dropdown', o: ['MSIL', 'Proprietary'], by: 'PIC', src: 'mapping', dash: true, list: true, rules: [YES] },
+  { k: 'drawing_applicability', l: 'Drawing applicability', t: 'yesNo', by: 'PIC', req: true },
+  { k: 'spec_drawing_availability', l: 'Spec drawing availability', t: 'dropdown', o: ['Available', 'Not Available'], by: 'PIC', src: 'mapping', req: true, dash: true, list: true, rules: [YES] },
+  { k: 'final_drawing_availability', l: 'Final drawing availability', t: 'dropdown', o: ['Available', 'Not Available'], by: 'PIC', src: 'mapping', req: true, rules: [YES] },
+  { k: 'part_classification', l: 'Part classification', t: 'dropdown', o: ['MSIL', 'Proprietary'], by: 'PIC', src: 'mapping', req: true, dash: true, list: true, rules: [YES] },
   { k: 'monitoring_required_reason', l: 'Monitoring required reason', t: 'dropdown', o: ['New Part', 'ECN Part'], by: 'PIC', src: 'sap', rules: [YES] },
   { k: 'target_date_msil_drawing', l: 'Target date – MSIL drawing', t: 'date', by: 'System', src: 'calculated', rules: [YES, onlyWhen('part_classification', 'MSIL')] },
   { k: 'target_date_proprietary_part', l: 'Target date – Proprietary part', t: 'date', by: 'System', src: 'enovia', rules: [YES, onlyWhen('part_classification', 'Proprietary')] }
@@ -176,7 +193,7 @@ const ACCEPT_REJECT = ['Accept', 'Reject']
 const ACCEPT_SEND_BACK = ['Accept', 'Send back']
 const PP3: PpFieldSpec[] = [
   {
-    k: 'sor_categories', l: 'SOR categories', t: 'table', by: 'Vendor', val: true,
+    k: 'sor_categories', l: 'SOR categories', t: 'table', by: 'Vendor', val: true, req: true,
     cols: [
       { key: 'sor_category_name', label: 'SOR category', type: 'text', required: true },
       { key: 'total', label: 'Total', type: 'number', required: true },
@@ -187,7 +204,9 @@ const PP3: PpFieldSpec[] = [
   },
   {
     k: 'disagreed_points', l: 'Disagreed points (one row per disagreed point)', t: 'table', by: 'Vendor', val: true,
-    derived: { from: 'count', fieldKey: 'sor_categories', countColumn: 'disagree', labelColumn: 'sor_category_name', targetLabelColumn: 'category' },
+    // The vendor may delete a point it now agrees to (client point 177): Disagree drops by one, the category total must
+    // then be fixed (Agree / Not applicable + 1); deleted points stay on record.
+    derived: { from: 'count', fieldKey: 'sor_categories', countColumn: 'disagree', labelColumn: 'sor_category_name', targetLabelColumn: 'category', rowsDeletable: true },
     rowNoun: 'point',
     cols: [
       // 1. SOR Category
@@ -218,7 +237,11 @@ const PP3: PpFieldSpec[] = [
         { role: 'PIC', decisionColumn: 'pic_decision', acceptValue: 'Accept', rejectValue: 'Send back', columns: ['classification', 'pic_remark'], commentColumn: 'pic_remark', rejectTo: [{ label: 'Send back to Vendor', to: 'Vendor' }] },
         { role: 'SIC', decisionColumn: 'sic_decision', acceptValue: 'Accept', rejectValue: 'Reject', columns: ['sic_comment', 'sic_route'], commentColumn: 'sic_comment', routeColumn: 'sic_route', rejectTo: [{ label: 'Send back to Vendor', to: 'Vendor' }, { label: 'Send back to PIC', to: 'PIC' }] },
         { role: 'DPM', decisionColumn: 'dpm_decision', acceptValue: 'Accept', rejectValue: 'Reject', columns: ['dpm_comment'], commentColumn: 'dpm_comment', rejectTo: [{ label: 'Send back to PIC', to: 'PIC' }] }
-      ]
+      ],
+      // The SOR moves as a whole: the SIC starts once the PIC has accepted every point, the DPM once the SIC has.
+      wholeSet: true,
+      // The vendor never sees an acceptance (only "Sent back"), and every MSIL reviewer shows as "MSIL".
+      outsideView: { roles: ['Vendor'], reviewersAs: 'MSIL' }
     }
   }
 ]
@@ -271,52 +294,195 @@ const PP10: PpFieldSpec[] = [
   { k: 'accuracy', l: 'Accuracy %', t: 'percent', by: 'System', src: 'calculated', dash: true, rules: [APPLIC] }
 ]
 
-// ── PP11 · Part inspection with deviation status (the OT pattern; configuration only) ─────────────────────────────
-// Vendor: applicability (Y / N). System (fetched as the form opens, never left blank): target date, actual date,
-// completed, evidence, status OK / NG. Target date breached (actual after it, or none yet and today past it) → the
-// vendor's delay reason (reason + remark, as OT). NG → one row per NG (category, observation — vendor or PIC — and
-// correction timeline — vendor), reviewed by the PIC (accept / reject loop, as OT). A correction timeline beyond MRD →
-// deviation pop-up: raised?, E-Doc number, approval status (fetched from E-Doc) — PIC only. Re-verification: separate.
+// ── PP11 · Part inspection with deviation status ─────────────────────────────────────────────────────────────────
+// Every step is a table; where the vendor and the PIC judge the same thing the header is split Vendor | PIC.
+// Vendor: applicability (Y / N, reason for N — the PIC approves or sends the form back). First inspection: target date
+// (ENOVIA) and evidence (SAP) shown in the row; the vendor enters the date, the ECN and OK / NG; the PIC always inspects
+// too and the PIC's judgment is final. Any NG opens a round: one row per NG point (who raised it and the round are
+// filled by the system), the vendor's correction timeline and action plan, and the PIC's Accept / Reject on each row.
+// The PIC can add points at any time; they go to the vendor for the timeline and plan. All points of the round
+// accepted → that round's re-inspection row (vendor date, status, evidence uploaded in EPMP; PIC date and status),
+// shown under the round. NG at re-inspection → the next round, and so on until the PIC says OK. Target date breached →
+// the vendor's delay reason. A correction timeline beyond MRD → deviation (E-Doc number and approval status, the PIC).
 const INSP_APPLIES = eq(F('inspection_applicability'), K('Y'))
 const INSP = { when: INSP_APPLIES, action: 'show' as const }
-const IS_NG = AND(INSP_APPLIES, eq(F('inspection_status'), K('NG')))
+const PIC_FIRST_NG = AND(INSP_APPLIES, eq(F('first_inspection.msil_status'), K('NG')))
+const VENDOR_FIRST_NG = AND(INSP_APPLIES, eq(F('first_inspection.vendor_status'), K('NG')))
+const IS_NG = OR(VENDOR_FIRST_NG, PIC_FIRST_NG)
 const NG_BEYOND_MRD = AND(IS_NG, anyRow('ng_rows', gt(F('date'), MRD)))
-const TARGET_BREACHED = AND(INSP_APPLIES, filled(F('inspection_target_date')), OR(
-  gt(F('inspection_actual_date'), F('inspection_target_date')),
-  AND(blank(F('inspection_actual_date')), gt(TODAY, F('inspection_target_date')))
-))
-const PI_NG = 'NG details (PIC review)'
+/** Row: the inspection's target date is missed (inspected after it, or not inspected and today is past it). */
+const ROW_LATE = AND(filled(F('target_date')), OR(gt(F('vendor_date'), F('target_date')), AND(blank(F('vendor_date')), gt(TODAY, F('target_date')))))
+/** MRD is the deciding date: the vendor's inspection is after the MRD (or, not done yet, the MRD has passed). */
+const ROW_BEYOND_MRD = AND(filled(MRD), OR(gt(F('vendor_date'), MRD), AND(blank(F('vendor_date')), filled(F('target_date')), gt(TODAY, MRD))))
+const ROW_WITHIN_MRD = OR(blank(MRD), AND(filled(F('vendor_date')), le(F('vendor_date'), MRD)), AND(blank(F('vendor_date')), le(TODAY, MRD)))
+/** Target date missed, still within MRD: a delay. */
+const ROW_DELAY = AND(ROW_LATE, ROW_WITHIN_MRD)
+/**
+ * On an inspection row: a delay reason when its target date is missed within MRD; past the MRD the reason for going
+ * beyond MRD instead (same reason list). One remark for either.
+ */
+const delayCols = (beyond: ConditionNode, delay: ConditionNode = ROW_DELAY): TableColumn[] => [
+  { key: 'reason', label: 'Delay reason', type: 'dropdown', optionsFrom: 'delay-reasons', enteredBy: 'Vendor', showRule: delay, requiredRule: delay },
+  { key: 'mrd_reason', label: 'Reason for beyond MRD', type: 'dropdown', optionsFrom: 'delay-reasons', enteredBy: 'Vendor', showRule: beyond, requiredRule: beyond },
+  { key: 'remark', label: 'Remark', type: 'longText', enteredBy: 'Vendor', showRule: OR(delay, beyond), requiredRule: OR(delay, beyond) }
+]
+const DELAY_COLS = delayCols(ROW_BEYOND_MRD)
+/**
+ * Re-inspection: its target date is the round's latest correction timeline, so a target beyond MRD was already explained
+ * on the NG points (their own reason for beyond MRD); the round asks only when no point explains it (inspected late).
+ */
+// Not asked while the re-inspection waits for MSIL's decisions on the round's points (it can't be done yet).
+const REINSP_READY = HOST_NOT_WAITING('vendor_date', 'round_open')
+const REINSP_DELAY_COLS = delayCols(AND(REINSP_READY, ROW_BEYOND_MRD, OR(blank(F('target_date')), le(F('target_date'), MRD))), AND(REINSP_READY, ROW_DELAY))
+/** A correction timeline after the MRD: the vendor says why (MRD is the deciding date). */
+const TIMELINE_BEYOND_MRD = AND(filled(MRD), gt(F('date'), MRD))
+const OK_NG = ['OK', 'NG']
+const fromField = (key: string): CalcSpec => ({ rules: [{ when: filled(F(key)), value: { kind: 'operand', operand: F(key) } }], else: val('') })
+/** Row: Yes when the vendor's status equals the PIC's, No when they differ (blank until the PIC has judged). */
+const MATCH: CalcSpec = {
+  rules: [
+    { when: AND(filled(F('msil_status')), eq(F('vendor_status'), F('msil_status'))), value: val('Yes') },
+    { when: filled(F('msil_status')), value: val('No') }
+  ],
+  else: val('')
+}
+/**
+ * The result, from the points (the PIC's judgment on each is final): once re-inspected, OK when the PIC has closed
+ * every point of the latest round, NG while any is open; before that, the PIC's first-inspection status.
+ */
+const FINAL_STATUS: CalcSpec = {
+  rules: [
+    { when: AND(gt(F('reinspection_rows'), K(0)), gt(F('round_points'), K(0)), eq(F('round_unclosed'), K(0))), value: val('OK') },
+    { when: gt(F('reinspection_rows'), K(0)), value: val('NG') },
+    { when: filled(F('first_inspection.msil_status')), value: { kind: 'operand', operand: F('first_inspection.msil_status') } }
+  ],
+  else: val('')
+}
+const count = (table: string, where?: ConditionNode): CalcSpec => ({ rules: [], else: { kind: 'aggregate', fn: 'count', sources: [{ table }], ...(where ? { where } : {}) } })
+const CURRENT_ROUND = eq(F('round'), F('current_round'))
+const CASE_OPEN = eq(F('case_status'), K('Open'))
+/**
+ * A point carried from the previous round (it has a number there): the vendor's closure comment and judgment in this
+ * round, then MSIL's Accept (closed) / Reject (not closed); a new plan and target date only when it is not closed.
+ */
+export const CARRIED = CARRIED_ROW
+const NEEDS_PLAN = NEEDS_PLAN_ROW
+/** A point that holds its round up: not closed by MSIL, and its plan / closure not yet accepted. */
+const UNSETTLED = unsettledRow('plan', 'date')
+/** Every point of the current round settled and at least one still open → the next re-inspection (round n + 1). */
+// The next round waits for the re-inspection of this one (its vendor date), done once every point of the round is decided.
+const REINSPECTION_DUE = AND(CASE_OPEN, gt(F('round_points'), K(0)), eq(F('round_open'), K(0)), gt(F('round_unclosed'), K(0)), OR(eq(F('reinspection_rows'), K(0)), filled(F('reinspection.vendor_date'))))
+/** Back to the vendor: a plan to give (a PIC point, or a point MSIL did not close), a closure to give, or a round with no points. */
+const VENDOR_NEEDED = OR(
+  AND(IS_NG, gt(F('pic_points_waiting'), K(0))),
+  AND(IS_NG, gt(F('closure_waiting'), K(0))),
+  AND(IS_NG, CASE_OPEN, eq(F('round_points'), K(0)))
+)
+/**
+ * One NG point per row, in the round it is worked in. Round 1: raised, plan + target (accepted by MSIL). Every later
+ * round: the open points carried in (same number) get the vendor's closure comment and judgment, and MSIL's Accept
+ * (closed) / Reject (not closed); a point not closed takes a new plan and target date; new points can be raised too.
+ */
+const POINT_COLS: TableColumn[] = [
+  { key: 'round', label: 'Round', type: 'number', enteredBy: 'System', autoFill: { from: 'field', key: 'current_round' } },
+  { key: 'point_no', label: '#', type: 'number', enteredBy: 'System', autoFill: { from: 'field', key: 'next_point_no' } },
+  { key: 'carried', label: 'Carried from round', type: 'number', enteredBy: 'System', visibleTo: ['System'] },
+  { key: 'raised_by', label: 'NG raised by', type: 'text', enteredBy: 'System', autoFill: { from: 'author' } },
+  { key: 'cat', label: 'NG category', type: 'dropdown', options: ['Appearance', 'Dimension', 'Material', 'Performance', 'Regulation'], required: true, ownerFrom: 'raised_by', lockRule: CARRIED },
+  { key: 'obs', label: 'NG observation', type: 'longText', required: true, ownerFrom: 'raised_by', lockRule: CARRIED },
+  ...closureCols(),
+  { key: 'date', label: 'Correction timeline', type: 'date', enteredBy: 'Vendor', showRule: NEEDS_PLAN, requiredRule: NEEDS_PLAN },
+  { key: 'plan', label: 'Action plan', type: 'longText', enteredBy: 'Vendor', showRule: NEEDS_PLAN, requiredRule: NEEDS_PLAN },
+  { key: 'mrd_reason', label: 'Reason for beyond MRD', type: 'dropdown', optionsFrom: 'delay-reasons', enteredBy: 'Vendor', showRule: AND(NEEDS_PLAN, TIMELINE_BEYOND_MRD), requiredRule: AND(NEEDS_PLAN, TIMELINE_BEYOND_MRD) },
+  { key: 'mrd_remark', label: 'Beyond MRD remark', type: 'longText', enteredBy: 'Vendor', showRule: AND(NEEDS_PLAN, TIMELINE_BEYOND_MRD), requiredRule: AND(NEEDS_PLAN, TIMELINE_BEYOND_MRD) },
+  { key: 'pic_decision', label: 'PIC decision', type: 'dropdown', options: ACCEPT_REJECT, enteredBy: 'PIC', required: true },
+  { key: 'pic_remark', label: 'PIC remark', type: 'longText', enteredBy: 'PIC', showWhen: { column: 'pic_decision', equals: ['Reject'] }, requiredWhen: { column: 'pic_decision', equals: ['Reject'] } }
+]
 const PP11: PpFieldSpec[] = [
   { k: 'inspection_applicability', l: 'Inspection applicability (on basis of part applicable for PP trial)', t: 'yesNo', by: 'Vendor', val: true, req: true },
-  { k: 'inspection_target_date', l: 'Inspection target date', t: 'date', by: 'System', src: 'enovia', autoFetch: true, frules: [INSP] },
-  { k: 'inspection_actual_date', l: 'Inspection actual date', t: 'date', by: 'System', src: 'sap', autoFetch: true, frules: [INSP] },
-  { k: 'inspection_completed', l: 'Inspection completed', t: 'yesNo', by: 'System', src: 'enovia', autoFetch: true, frules: [INSP] },
-  { k: 'evidence_attachment', l: 'Evidence attachment', t: 'yesNo', by: 'System', src: 'sap', autoFetch: true, frules: [INSP] },
-  { k: 'inspection_status', l: 'Inspection status', t: 'dropdown', o: ['OK', 'NG'], by: 'System', src: 'enovia', autoFetch: true, dash: true, list: true, frules: [INSP] },
   {
-    k: 'delay_reason', l: 'Delay reason and remark (target date breached)', t: 'table', by: 'Vendor', val: true, minRows: 1,
-    cols: [
-      { key: 'reason', label: 'Reason', type: 'dropdown', optionsFrom: 'delay-reasons', required: true },
-      { key: 'remark', label: 'Remark', type: 'longText', required: true }
-    ],
-    frules: [{ when: TARGET_BREACHED, action: 'show' }, { when: TARGET_BREACHED, action: 'makeMandatory' }]
+    k: 'applicability_reason', l: 'Reason (not applicable)', t: 'longText', by: 'Vendor', val: true,
+    frules: [{ when: eq(F('inspection_applicability'), K('N')), action: 'show' }, { when: eq(F('inspection_applicability'), K('N')), action: 'makeMandatory' }]
   },
+  // Fetched for the first-inspection row (not shown on their own).
+  { k: 'inspection_target_date', l: 'Inspection target date', t: 'date', by: 'System', src: 'enovia', autoFetch: true, hidden: true },
+  { k: 'evidence_attachment', l: 'Evidence attachment', t: 'yesNo', by: 'System', src: 'sap', autoFetch: true, hidden: true },
   {
-    k: 'ng_rows', l: 'NG details', t: 'table', by: 'Vendor', alsoBy: ['PIC'], val: true, section: PI_NG, minRows: 1, rowNoun: 'NG',
+    k: 'first_inspection', l: 'First inspection', t: 'table', by: 'Vendor', val: true, maxRows: 1, rowNoun: 'inspection',
+    // Round 1's inspection (shown at the top of the Round 1 card once there is a round).
+    showUnderGroupsOf: 'ng_rows', groupOffset: 0,
     cols: [
-      { key: 'cat', label: 'NG category', type: 'dropdown', options: ['Appearance', 'Dimension', 'Material', 'Performance', 'Regulation'], required: true },
-      { key: 'obs', label: 'NG observation', type: 'longText', required: true },
-      { key: 'date', label: 'Correction timeline', type: 'date', enteredBy: 'Vendor', required: true }
+      { key: 'target_date', label: 'Inspection target date', type: 'date', enteredBy: 'System', calc: fromField('inspection_target_date') },
+      { key: 'vendor_date', label: 'Vendor', group: 'Actual inspection date', type: 'date', enteredBy: 'Vendor', required: true },
+      { key: 'msil_date', label: 'PIC (MSIL)', group: 'Actual inspection date', type: 'date', enteredBy: 'PIC', requiredRule: filled(F('msil_status')) },
+      { key: 'ecn', label: 'ECN against which the part was checked', type: 'text', enteredBy: 'Vendor', required: true },
+      { key: 'vendor_status', label: 'Vendor', group: 'Inspection status', type: 'dropdown', options: OK_NG, enteredBy: 'Vendor', required: true },
+      { key: 'msil_status', label: 'PIC (MSIL)', group: 'Inspection status', type: 'dropdown', options: OK_NG, enteredBy: 'PIC', requiredRule: filled(F('msil_date')) },
+      // SAP's Y / N, shown as Yes / No.
+      { key: 'evidence', label: 'Evidence in SAP', type: 'text', enteredBy: 'System', calc: { rules: [{ when: eq(F('evidence_attachment'), K('Y')), value: val('Yes') }, { when: eq(F('evidence_attachment'), K('N')), value: val('No') }], else: val('') } },
+      // Evidence can also be uploaded in the first round; it is needed once the vendor has inspected and SAP has none.
+      { key: 'evidence_file', label: 'Upload evidence', type: 'file', enteredBy: 'Vendor', requiredRule: AND(filled(F('vendor_date')), ne(F('evidence'), K('Yes'))) },
+      { key: 'match', label: 'Vendor matches PIC', type: 'text', enteredBy: 'System', hiddenFromVendor: true, calc: MATCH },
+      ...DELAY_COLS
     ],
+    frules: [INSP, { when: INSP_APPLIES, action: 'makeMandatory' }]
+  },
+  // Rounds (calculated, not shown): NG found at re-inspection opens the next round; the current round's points and how
+  // many of them are not accepted yet; how many re-inspection rows there are.
+  // Round n + 1 starts with re-inspection n; its points are the ones carried from round n plus any new ones.
+  { k: 'current_round', l: 'Current round', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: { rules: [], else: { kind: 'math', op: '+', left: F('reinspection_rows'), right: K(1) } } },
+  { k: 'next_point_no', l: 'Next NG point number', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: { rules: [], else: { kind: 'math', op: '+', left: F('new_points'), right: K(1) } } },
+  { k: 'new_points', l: 'NG points raised', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('ng_rows', blank(F('carried'))) },
+  { k: 'round_points', l: 'NG points in the current round', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('ng_rows', CURRENT_ROUND) },
+  { k: 'round_open', l: 'Points of the current round not settled', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('ng_rows', AND(CURRENT_ROUND, UNSETTLED)) },
+  { k: 'round_unclosed', l: 'Points of the current round not closed by MSIL', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('ng_rows', AND(CURRENT_ROUND, ne(F('pic_judgment'), K('Accept')))) },
+  { k: 'prev_round_open', l: 'Points of the round just re-inspected not settled', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('ng_rows', AND(eq(F('round'), F('reinspection_rows')), UNSETTLED)) },
+  { k: 'pic_points_waiting', l: "Plans the vendor still owes", t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('ng_rows', AND(CURRENT_ROUND, NEEDS_PLAN, OR(blank(F('plan')), blank(F('date'))))) },
+  { k: 'closure_waiting', l: "Closure comments the vendor still owes", t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('ng_rows', AND(CURRENT_ROUND, CARRIED, blank(F('vendor_judgment')))) },
+  // The next re-inspection is due on the latest correction timeline of the current round.
+  { k: 'next_target', l: 'Next re-inspection target date', t: 'date', by: 'System', src: 'calculated', hidden: true, calc: { rules: [], else: { kind: 'aggregate', fn: 'max', sources: [{ table: 'ng_rows', column: 'date' }], where: AND(CURRENT_ROUND, ne(F('pic_judgment'), K('Accept'))) } } },
+  { k: 'reinspection_rows', l: 'Re-inspection rows', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('reinspection') },
+  // The PIC's judgment is final: the latest one is the inspection status; OK closes the case.
+  { k: 'inspection_status', l: 'Inspection status (PIC)', t: 'dropdown', o: OK_NG, by: 'System', src: 'calculated', dash: true, list: true, hidden: true, calc: FINAL_STATUS },
+  { k: 'case_status', l: 'Case status', t: 'dropdown', o: ['Open', 'Closed'], by: 'System', src: 'calculated', dash: true, list: true, hidden: true, calc: { rules: [{ when: eq(F('inspection_status'), K('OK')), value: val('Closed') }, { when: eq(F('inspection_status'), K('NG')), value: val('Open') }, { when: VENDOR_FIRST_NG, value: val('Open') }], else: val('') } },
+  // (the vendor's NG keeps the case open until the PIC gives his own result, so accepted points lead to the re-inspection)
+  {
+    k: 'ng_rows', l: 'Correction rounds', t: 'table', by: 'Vendor', val: true, addRowsBy: ['Vendor', 'PIC'], rowNoun: 'NG point', groupRowsBy: 'round',
+    cols: POINT_COLS,
+    rowReview: {
+      // MSIL accepts each plan and target date; on a carried point the vendor reports closed, its ✓ / ✕ closes it or not.
+      stages: [pointStage()],
+      // Accepted points lead to the re-inspection, not to approval; the PIC adds points at any time.
+      approveWhenClosed: false,
+      reviewerAddsRows: true,
+      sendEachRow: true
+    },
+    rowStatus: POINT_ROW_STATUS,
     frules: [{ when: IS_NG, action: 'show' }, { when: IS_NG, action: 'makeMandatory' }]
   },
   // Kept for Lessons learnt ("late when true"): a correction timeline beyond MRD.
   { k: 'correction_beyond_mrd', l: 'Correction beyond MRD', t: 'flag', by: 'System', src: 'calculated', hidden: true, calc: { rules: [{ when: NG_BEYOND_MRD, value: val(true) }], else: val(false) } },
-  // Re-verification of the corrected NG (separate from the inspection above), by the PIC.
-  { k: 'reverification_date', l: 'Re-verification date', t: 'date', by: 'PIC', section: 'Re-verification', frules: [{ when: IS_NG, action: 'show' }] },
-  { k: 'reverification_status', l: 'Re-verification status', t: 'dropdown', o: ['OK', 'NG'], by: 'PIC', section: 'Re-verification', frules: [{ when: IS_NG, action: 'show' }] },
-  // Deviation (correction beyond MRD): MSIL only — the pop-up asks "raised?", then the E-Doc number; the status is fetched.
-  { k: 'deviation_raised', l: 'Deviation raised', t: 'yesNo', by: 'PIC', section: 'Deviation' },
+  {
+    // Re-inspection n opens round n + 1 (shown at the top of that round's card); it starts once every point of round n is
+    // accepted, due on that round's latest correction timeline.
+    k: 'reinspection', l: 'Re-inspection', t: 'table', by: 'Vendor', val: true, maxRows: 1, lockEarlierRows: true, alwaysEditable: true, rowNoun: 're-inspection',
+    showUnderGroupsOf: 'ng_rows', groupOffset: 1,
+    // Withdrawn again (still empty) when the PIC sends a point of the round back.
+    // Starting re-inspection n carries round n's open points into round n + 1 for their closure.
+    nextRow: { when: REINSPECTION_DUE, keepWhile: eq(F('prev_round_open'), K(0)), carry: { table: 'ng_rows', roundColumn: 'round', when: ne(F('pic_judgment'), K('Accept')), keep: ['point_no', 'raised_by', 'cat', 'obs'], fromColumn: 'carried', copy: liveCopy('date') } },
+    cols: [
+      { key: 'target_date', label: 'Re-inspection target date', type: 'date', enteredBy: 'System', autoFill: { from: 'field', key: 'next_target' } },
+      // One re-inspection at the end of the round: it opens once MSIL has decided every point of the round.
+      { key: 'vendor_date', label: 'Vendor', group: 'Actual re-inspection date', type: 'date', enteredBy: 'Vendor', required: true, lockRule: HOST_WAITS('round_open'), lockMessage: HOST_WAITS_MSG },
+      { key: 'msil_date', label: 'PIC (MSIL)', group: 'Actual re-inspection date', type: 'date', enteredBy: 'PIC', lockRule: HOST_WAITS('round_open'), lockMessage: HOST_WAITS_MSG },
+      // The re-inspection's result comes from the points below (each closed or not), not from one status.
+      { key: 'evidence', label: 'Evidence attachment', type: 'file', enteredBy: 'Vendor', required: true, lockRule: HOST_WAITS('round_open') },
+      ...REINSP_DELAY_COLS
+    ],
+    frules: [{ when: AND(IS_NG, filled(F('reinspection'))), action: 'show' }]
+  },
+  // Deviation (correction beyond MRD): the PIC answers "raised?", then the E-Doc number and the approval status.
+  { k: 'deviation_raised', l: 'Deviation raised', t: 'dropdown', o: ['Yes', 'No', 'Not applicable'], by: 'PIC', section: 'Deviation' },
   { k: 'e_doc_number', l: 'E-Doc number', t: 'text', by: 'PIC', section: 'Deviation', search: true },
   { k: 'deviation_approval_status', l: 'Deviation approval status', t: 'dropdown', o: ['Approved', 'Pending', 'Rejected'], by: 'PIC', section: 'Deviation', dash: true }
 ]
@@ -328,7 +494,7 @@ const MIZ_TABLE = 'mizenboshi_item_status'
 const anyRejected = anyRow(MIZ_TABLE, gt(F('rejected'), K(0)))
 const PP6: PpFieldSpec[] = [
   { k: 'newness_score', l: 'Newness score', t: 'dropdown', o: ['3', '4', '5', '3+4', '3+5', '4+5', '3+4+5'], by: 'PIC', src: 'dropdown', req: true, dash: true, list: true },
-  { k: 'newness_type', l: 'Newness type', t: 'dropdown', o: ['New Technology/New Process', 'New Technology/New Design'], by: 'PIC', src: 'dropdown', req: true, dash: true },
+  { k: 'newness_type', l: 'Newness type', t: 'dropdown', o: ['New Technology', 'New Design', 'Both'], by: 'PIC', src: 'dropdown', req: true, dash: true },
   { k: 'remark', l: 'Newness detail', t: 'longText', by: 'PIC' },
   { k: 'count_of_mizenboshi_items', l: 'Count of Mizenboshi points', t: 'number', by: 'PIC', req: true, dash: true, list: true },
   {
@@ -351,6 +517,9 @@ const PP6: PpFieldSpec[] = [
   { k: 'actual_end_date', l: 'Actual end date', t: 'date', by: 'PIC' }
 ]
 
+const AUDIT_ROUND = eq(F('round'), F('audit_current_round'))
+/** Back to the vendor: a plan or a closure owed on an observation of the current round. */
+const AUDIT_VENDOR_NEEDED = AND(eq(F('audit_case_status'), K('Open')), OR(gt(F('audit_pic_waiting'), K(0)), gt(F('audit_closure_waiting'), K(0))))
 // ── MPP05 · Process audit status ─────────────────────────────────────────────────────────────────────────────────
 // Applicability is set on the Applicability screen (shown on the form; No hides the rest). The PIC enters the audit
 // dates and OK / NG in EPMP (ENOVIA is not relied on yet); Completed / Pending follows the actual date. On NG the Vendor
@@ -365,30 +534,61 @@ const MPP5: PpFieldSpec[] = [
     calc: { rules: [{ when: filled(F('audit_actual_date')), value: val('Completed') }], else: val('Pending') }
   },
   { k: 'audit_status', l: 'Audit status', t: 'dropdown', o: ['OK', 'NG'], by: 'PIC', vendor: true, dash: true, list: true },
+  // Rounds: re-audit n opens round n + 1, which holds round n's observations carried for closure, plus new ones.
+  ...closureCalcs({ table: 'ng_observations', host: 're_audit', p: 'audit_', plan: 'action_plan', date: 'target_date', round: AUDIT_ROUND }),
+  { k: 'audit_next_target', l: 'Next re-audit target date', t: 'date', by: 'System', src: 'calculated', hidden: true, calc: { rules: [], else: { kind: 'aggregate', fn: 'max', sources: [{ table: 'ng_observations', column: 'target_date' }], where: AND(AUDIT_ROUND, ne(F('pic_judgment'), K('Accept'))) } } },
   {
-    k: 'ng_observations', l: 'NG observations (one row per observation)', t: 'table', by: 'Vendor', val: true, addRowsBy: ['PIC'],
+    // The result from the observations: once re-audited, OK when MSIL closed every observation of the latest round.
+    k: 'audit_result', l: 'Audit result', t: 'dropdown', o: ['OK', 'NG'], by: 'System', src: 'calculated', vendor: true, dash: true, list: true, hidden: true,
+    calc: { rules: [{ when: AND(gt(F('audit_host_rows'), K(0)), gt(F('audit_round_points'), K(0)), eq(F('audit_round_unclosed'), K(0))), value: val('OK') }, { when: gt(F('audit_host_rows'), K(0)), value: val('NG') }, { when: filled(F('audit_status')), value: { kind: 'operand', operand: F('audit_status') } }], else: val('') }
+  },
+  { k: 'audit_case_status', l: 'Audit case status', t: 'dropdown', o: ['Open', 'Closed'], by: 'System', src: 'calculated', dash: true, list: true, hidden: true, calc: { rules: [{ when: eq(F('audit_result'), K('OK')), value: val('Closed') }, { when: eq(F('audit_result'), K('NG')), value: val('Open') }], else: val('') } },
+  {
+    k: 'ng_observations', l: 'NG observations (one row per observation)', t: 'table', by: 'Vendor', val: true, addRowsBy: ['PIC'], groupRowsBy: 'round',
     frules: [{ when: eq(F('audit_status'), K('NG')), action: 'show' }],
     rowNoun: 'observation',
     cols: [
-      { key: 'observation', label: 'NG observation', type: 'longText', required: true, enteredBy: 'PIC' },
-      { key: 'action_plan', label: 'Action plan', type: 'longText', required: true },
-      { key: 'target_date', label: 'Target date', type: 'date', required: true },
+      { key: 'round', label: 'Round', type: 'number', enteredBy: 'System', autoFill: { from: 'field', key: 'audit_current_round' } },
+      ...pointCols('audit_next_point_no'),
+      { key: 'raised_by', label: 'Raised by', type: 'text', enteredBy: 'System', autoFill: { from: 'author' } },
+      { key: 'observation', label: 'NG observation', type: 'longText', required: true, enteredBy: 'PIC', lockRule: CARRIED_ROW },
+      ...closureCols(),
+      { key: 'action_plan', label: 'Action plan', type: 'longText', enteredBy: 'Vendor', showRule: NEEDS_PLAN_ROW, requiredRule: NEEDS_PLAN_ROW },
+      { key: 'target_date', label: 'Target date', type: 'date', enteredBy: 'Vendor', showRule: NEEDS_PLAN_ROW, requiredRule: NEEDS_PLAN_ROW },
       // Only when the target date is after the (OTOP) MRD.
-      { key: 'delay_reason', label: 'Delay reason (target date after MRD)', type: 'longText', showRule: gt(F('target_date'), MRD), requiredRule: gt(F('target_date'), MRD) },
-      { key: 'actual_closure_date', label: 'Actual closure date', type: 'date', fillAfterAccept: true },
+      { key: 'delay_reason', label: 'Delay reason (target date after MRD)', type: 'longText', enteredBy: 'Vendor', showRule: AND(NEEDS_PLAN_ROW, gt(F('target_date'), MRD)), requiredRule: AND(NEEDS_PLAN_ROW, gt(F('target_date'), MRD)) },
       { key: 'pic_decision', label: 'PIC decision', type: 'dropdown', options: ACCEPT_REJECT, enteredBy: 'PIC', required: true },
-      { key: 'pic_remark', label: 'PIC remark', type: 'longText', enteredBy: 'PIC', showWhen: { column: 'pic_decision', equals: ['Accept', 'Reject'] }, requiredWhen: { column: 'pic_decision', equals: ['Reject'] } }
+      { key: 'pic_remark', label: 'PIC remark', type: 'longText', enteredBy: 'PIC', showWhen: { column: 'pic_decision', equals: ['Reject'] }, requiredWhen: { column: 'pic_decision', equals: ['Reject'] } }
     ],
     rowReview: {
-      stages: [
-        { role: 'PIC', decisionColumn: 'pic_decision', acceptValue: 'Accept', rejectValue: 'Reject', columns: ['pic_remark'], commentColumn: 'pic_remark', rejectTo: [{ label: 'Send back to Vendor', to: 'Vendor' }] }
-      ]
-    }
+      stages: [pointStage()],
+      // Accepted plans lead to the re-audit, not to approval; the PIC adds observations at any time.
+      approveWhenClosed: false,
+      reviewerAddsRows: true,
+      sendEachRow: true
+    },
+    rowStatus: POINT_ROW_STATUS
+  },
+  {
+    // Re-audit n (by the PIC, due on the round's latest target date) opens round n + 1 and carries the open observations.
+    k: 're_audit', l: 'Re-audit', t: 'table', by: 'PIC', maxRows: 1, lockEarlierRows: true, alwaysEditable: true, rowNoun: 're-audit', vendor: true,
+    showUnderGroupsOf: 'ng_observations', groupOffset: 1,
+    groupTitles: { first: 'Re-audit', next: 'Re-audit' },
+    nextRow: {
+      when: AND(eq(F('audit_case_status'), K('Open')), gt(F('audit_round_points'), K(0)), eq(F('audit_round_open'), K(0)), gt(F('audit_round_unclosed'), K(0)), OR(eq(F('audit_host_rows'), K(0)), filled(F('re_audit.actual_date')))),
+      keepWhile: eq(F('audit_prev_round_open'), K(0)),
+      carry: { table: 'ng_observations', roundColumn: 'round', when: ne(F('pic_judgment'), K('Accept')), keep: ['point_no', 'raised_by', 'observation'], fromColumn: 'carried', copy: liveCopy('target_date') }
+    },
+    cols: [
+      { key: 'target_date', label: 'Re-audit target date', type: 'date', enteredBy: 'System', autoFill: { from: 'field', key: 'audit_next_target' } },
+      { key: 'actual_date', label: 'Re-audit actual date', type: 'date', enteredBy: 'PIC', lockRule: HOST_WAITS('audit_round_open'), lockMessage: HOST_WAITS_MSG }
+    ],
+    frules: [{ when: filled(F('re_audit')), action: 'show' }]
   }
 ]
 
 // ── MPP07 / Pilot · Homologation marking confirmation (a flow; camera status as a table, one row per cycle) ─────────
-// PIC fields: Homologation applicable → Regulatory marking applicable → Camera available.
+// PIC fields: Homologation applicable → Regulatory marking applicable; the Vendor's: Camera available.
 // Camera status table (Vendor, the PIC verifies), one row per update / verification cycle, columns appear as they apply:
 //   Camera already considered? No → target date (to consider) + remarks.
 //   Camera type (OCR / Image) only when the camera is available (PIC) and considered; then Camera implemented?
@@ -401,9 +601,11 @@ const MPP5: PpFieldSpec[] = [
 const HOMOLOG_APPLICABLE = eq(F('homologation_applicable'), K('Y'))
 const REG_MARKING = AND(HOMOLOG_APPLICABLE, eq(F('regulatory_marking_applicable'), K('Y')))
 const CAM = 'camera_status'
+/** Camera available = No: the camera journey (the status table) applies. Yes ends it there. */
+const CAM_NEEDED = AND(REG_MARKING, eq(F('camera_available'), K('N')))
 const YES_NO = ['Yes', 'No']
 const rConsideredNo = eq(F('considered'), K('No'))
-const rTypeShown = AND(eq(F('considered'), K('Yes')), eq(F('camera_available'), K('Y')))
+const rTypeShown = eq(F('considered'), K('Yes'))
 const rImplNo = eq(F('implemented'), K('No'))
 const rDelayed = OR(
   eq(F('msil_verification'), K('Not implemented')),
@@ -412,7 +614,7 @@ const rDelayed = OR(
 )
 const last = (col: string) => F(`${CAM}.${col}`)
 export const HOMOLOG_DEVIATION_WHEN = AND(
-  REG_MARKING,
+  CAM_NEEDED,
   OR(
     AND(eq(last('considered'), K('No')), OR(blank(last('consider_target_date')), gt(last('consider_target_date'), MRD))),
     AND(eq(last('implemented'), K('No')), eq(last('msil_verification'), K('Not implemented'))),
@@ -421,36 +623,66 @@ export const HOMOLOG_DEVIATION_WHEN = AND(
   )
 )
 const homShow = (when: ConditionNode): FieldRule[] => [{ when, action: 'show' }, { when, action: 'makeMandatory' }]
+// The implementation cycle, as rounds: a cycle that is not done (not considered, not implemented, or MSIL verification
+// Not implemented) gets the vendor's reason, action plan and revised target date — that opens the next cycle at once.
+/** Open while marking applies, a cycle exists and the camera is not verified Implemented (nor closed by a deviation). */
+const CAM_OPEN = AND(CAM_NEEDED, filled(F(CAM)), ne(last('msil_verification'), K('Implemented')), OR(blank(F('deviation_raised')), eq(F('deviation_raised'), K('No'))))
+const CAM_NEXT_CYCLE = AND(CAM_NEEDED, filled(last('revised_target_date')), ne(last('msil_verification'), K('Implemented')))
+/** MSIL found it not implemented and the vendor has not yet given the revised plan. */
+const CAM_NOT_IMPLEMENTED = AND(CAM_NEEDED, eq(last('msil_verification'), K('Not implemented')), blank(last('revised_target_date')))
+/**
+ * The vendor's turn: the PIC marked homologation and regulatory marking applicable and the vendor has not yet said
+ * whether the camera is available / considered, or MSIL found it not implemented (the vendor owes the revised plan).
+ */
+const CAM_VENDOR_NEEDED = OR(AND(REG_MARKING, blank(F('camera_available'))), AND(CAM_NEEDED, blank(last('considered'))), CAM_NOT_IMPLEMENTED)
+/** Approve: not applicable (homologation or marking N), the camera is available, or the camera case is closed (verified, or by a deviation). */
+const HOMOLOG_DONE = OR(eq(F('homologation_applicable'), K('N')), AND(HOMOLOG_APPLICABLE, eq(F('regulatory_marking_applicable'), K('N'))), AND(REG_MARKING, eq(F('camera_available'), K('Y'))), eq(F('camera_case_status'), K('Closed')))
+const DELAY_REASONS = ['Camera already planned but delay in implementation', 'SC approval pending', 'SC approved, vendor implementation pending']
 const HOMOLOG: PpFieldSpec[] = [
   { k: 'homologation_applicable', l: 'Homologation applicable', t: 'yesNo', by: 'PIC', req: true, vendor: true, dash: true, list: true },
   { k: 'regulatory_marking_applicable', l: 'Regulatory marking applicable', t: 'yesNo', by: 'PIC', vendor: true, frules: homShow(HOMOLOG_APPLICABLE) },
-  { k: 'camera_available', l: 'Camera available', t: 'yesNo', by: 'PIC', vendor: true, frules: homShow(REG_MARKING) },
+  // The vendor's (client point 189), answered after the PIC's two answers — also on a form already submitted.
+  { k: 'camera_available', l: 'Camera available', t: 'yesNo', by: 'Vendor', val: true, vendor: true, frules: [...homShow(REG_MARKING), { when: REG_MARKING, action: 'makeEditable' }] },
   {
-    k: CAM, l: 'Camera status (one row per update / verification cycle)', t: 'table', by: 'Vendor', val: true, minRows: 1, addRowsBy: ['Vendor', 'PIC'], logRows: true,
+    k: CAM, l: 'Camera status', t: 'table', by: 'Vendor', val: true, minRows: 1, maxRows: 1, logRows: true, rowNoun: 'cycle',
+    // One card per cycle (Round n · Camera check); earlier cycles locked; the next opens on the vendor's revised plan.
+    lockEarlierRows: true, groupTitles: { first: 'Camera check', next: 'Camera check' },
+    nextRow: { when: CAM_NEXT_CYCLE },
     // The vendor keeps updating rows after submission (each change is logged per row).
-    frules: [...homShow(REG_MARKING), { when: REG_MARKING, action: 'makeEditable' }],
+    // Only when the camera is not available (Yes ends the journey at "Camera available").
+    frules: [...homShow(CAM_NEEDED), { when: CAM_NEEDED, action: 'makeEditable' }],
     cols: [
+      // Each column appears (and is mandatory) once its condition applies: considered No → target date + remarks;
+      // Yes → camera type → implemented; implemented No → its target date; MSIL verification only once implemented is
+      // Yes (client, Nov 26); not implemented / a target date passed → reason for delay, action plan, revised target date.
       { key: 'considered', label: 'Camera already considered', type: 'dropdown', options: YES_NO, required: true },
-      { key: 'consider_target_date', label: 'Target date (to consider the camera)', type: 'date', showRule: rConsideredNo, requiredRule: rConsideredNo },
+      { key: 'consider_target_date', label: 'Target date', type: 'date', showRule: rConsideredNo, requiredRule: rConsideredNo },
       { key: 'consider_remarks', label: 'Remarks', type: 'text', showRule: rConsideredNo },
       { key: 'camera_type', label: 'Camera type', type: 'dropdown', options: ['OCR', 'Image'], showRule: rTypeShown, requiredRule: rTypeShown },
       { key: 'implemented', label: 'Camera implemented', type: 'dropdown', options: YES_NO, showRule: filled(F('camera_type')), requiredRule: filled(F('camera_type')) },
       { key: 'impl_target_date', label: 'Target date (implementation)', type: 'date', showRule: rImplNo, requiredRule: rImplNo },
-      { key: 'msil_verification', label: 'MSIL verification', type: 'dropdown', options: ['Implemented', 'Not implemented'], enteredBy: 'PIC', showRule: filled(F('implemented')) },
-      { key: 'reason_for_delay', label: 'Reason for delay', type: 'text', showRule: rDelayed, requiredRule: rDelayed },
+      { key: 'msil_verification', label: 'MSIL verification completed', type: 'dropdown', options: ['Implemented', 'Not implemented'], enteredBy: 'PIC', showRule: eq(F('implemented'), K('Yes')) },
+      { key: 'delay_category', label: 'Reason for delay', type: 'dropdown', options: DELAY_REASONS, showRule: rDelayed, requiredRule: rDelayed },
+      { key: 'reason_for_delay', label: 'Reason for delay (details)', type: 'text', showRule: rDelayed },
       { key: 'action_plan', label: 'Action plan', type: 'text', showRule: rDelayed, requiredRule: rDelayed },
       { key: 'revised_target_date', label: 'Revised target date', type: 'date', showRule: rDelayed, requiredRule: rDelayed }
     ]
   },
+  { k: 'camera_case_status', l: 'Camera case status', t: 'dropdown', o: ['Open', 'Closed'], by: 'System', src: 'calculated', vendor: true, dash: true, list: true, hidden: true, calc: { rules: [{ when: CAM_OPEN, value: val('Open') }, { when: AND(CAM_NEEDED, filled(F(CAM))), value: val('Closed') }], else: val('') } },
   // Latest verification, for lists and dashboards.
   { k: 'msil_verification_latest', l: 'MSIL verification (latest)', t: 'dropdown', o: ['Implemented', 'Not implemented'], by: 'System', src: 'calculated', vendor: true, dash: true, list: true, hidden: true, calc: { rules: [], else: { kind: 'operand', operand: last('msil_verification') } } },
   // Deviation answers: PIC only, entered in the pop-up (DeviationTrigger.popupOnly) and never shown to the vendor.
-  { k: 'deviation_raised', l: 'Deviation raised', t: 'yesNo', by: 'PIC' },
+  { k: 'deviation_raised', l: 'Deviation raised', t: 'dropdown', o: ['Yes', 'No', 'Not applicable'], by: 'PIC' },
   { k: 'e_doc_number', l: 'E-Doc number', t: 'text', by: 'PIC', search: true },
-  { k: 'e_doc_approval_status', l: 'Deviation approval status', t: 'dropdown', o: ['Approved', 'Pending', 'Rejected'], by: 'PIC', dash: true }
+  { k: 'e_doc_approval_status', l: 'E-Doc approval status', t: 'dropdown', o: ['Approved', 'Under approval', 'Rejected'], by: 'PIC', dash: true }
 ]
 const HOMOLOG_CONFIG: PpActivityConfig = {
   fields: HOMOLOG,
+  // No Approve while the camera is not verified (or marking applicability not answered); the vendor gets the form back
+  // whenever it is the vendor's turn (camera availability / status, or a revised plan after "Not implemented").
+  approveWhen: HOMOLOG_DONE,
+  approveHint: 'Approve appears once marking is not applicable, the camera is available, or MSIL verification says Implemented (or the deviation is answered).',
+  sendBackWhen: { when: CAM_VENDOR_NEEDED, comment: 'Homologation marking: give camera available and the camera status (or, after "Not implemented", the reason for delay, action plan and revised target date), then submit.' },
   // The camera table carries its own reason for delay.
   delayPopup: false,
   deviation: {
@@ -462,47 +694,37 @@ const HOMOLOG_CONFIG: PpActivityConfig = {
     raisedField: 'deviation_raised',
     manualStatus: true,
     fetchStatus: false,
-    popupOnly: true,
+    // On the form too (PIC only, hidden from the vendor), as well as in the pop-up.
+    popupOnly: false,
     approvalChain: false,
     enteredBy: 'PIC'
   }
 }
 
-// ── SOP15 · PPVT confirmation — the client's 7-stage flow (SOP16 "Vendor PPVT details" is folded into it) ─────────────
+// ── SOP15 · PPVT confirmation — rounds: the first PPVT, then a Re-PPVT after every NG, until quality and capacity are OK ──
+// One card per round (Round 1 · PPVT, Round 2 · Re-PPVT 1, …), each closed before the next opens.
 // 1 Part setup: QA department, SC, PIC, part no./name, vendor come from the part; every part is Vendor scope, the PIC
 //   marks selected parts MSIL scope.
-// 2 PPVT entry (Vendor): volume / day, target date, OK / NG (+ remark if NG); status Done / Not Done; OK closes the case;
-//   NG → NG type Quality / Capacity / Both.
-// 3 Capacity NG (Vendor): issue, capacity observed / day; Shortage / day = volume − observed (≤ 0 → "No shortage");
-//   action plan, capacity target date.   4 Quality NG (Vendor): issue, action plan, rejection %, quality target date.
-//   The Vendor then submits to the PIC.
-// 5 MSIL scope only (PIC): volume, OK / NG, NG type, capacity issue, capacity observed, quality issue, rejection %,
-//   entered blind (the Vendor's values are hidden from the PIC until the PIC marks the verification complete); shortage
-//   from the PIC's values; Vendor vs PIC comparison + vendor accuracy %. The PIC's values are final; the Vendor never sees
-//   them, nor the accuracy.
-// 6 Re-verification cycle (only if NG): PIC requirement (Re-PPVT / Countermeasure Verification / OK As It Is) and
-//   current status (description); capacity NG → PIC c/m category, Vendor implementation date; quality NG → PIC concern
-//   category, Vendor implementation date; Vendor target date (if pending) and final date for closure.
-// 7 Closure: PIC sets Open / Closed. Closed → complete, read-only. Open → the next cycle starts; with Re-PPVT the Vendor
-//   enters fresh PPVT results (back to stage 2; the form goes back to the Vendor). Every cycle and every PPVT entry is
-//   kept, with who changed what and when.
+// 2 PPVT entry (Vendor): volume / day, target date, OK / NG (+ remark if NG); status Done / Not Done; NG → NG type
+//   Quality / Capacity / Both. 3 Capacity NG: issue, capacity observed / day, shortage / day (volume − observed, ≤ 0 →
+//   "No shortage"), action plan, capacity target date. 4 Quality NG: issue, action plan, rejection %, quality target date.
+// 5 MSIL scope only (PIC): the PIC's own PPVT in the same round (volume, OK / NG, NG type, capacity issue / observed,
+//   quality issue, rejection %). The PIC's values are final and never shown to the Vendor; the PIC sees only their own
+//   values until they switch on "Show vendor's values" (Vendor | PIC side by side, with a match per value).
+// 6 PIC classification (internal, never shown to the Vendor): requirement (Re-PPVT / Countermeasure Verification / OK As
+//   It Is), current status, capacity c/m or quality concern category. The Vendor gives the implementation dates.
+// 7 Any NG (the final result: the PIC's for MSIL scope) → the Vendor must do a Re-PPVT, due on its latest capacity /
+//   quality target date: the next round opens and the form goes back to the Vendor. OK closes the case.
 // Not considered for EPMP (field sheet): Broad quality c/m category, PPVT NG category (R / Y / G).
 const P1 = '1 · Part setup'
-const P2 = '2 · PPVT details — Vendor'
+const P2 = '2 · PPVT rounds'
 const P5 = '3 · MSIL PIC verification (MSIL scope only)'
-const P6 = '4 · Re-verification and closure'
 const NG_TYPES = ['Quality', 'Capacity', 'Both']
 const MSIL_SCOPE = eq(F('msil_scope'), K('MSIL scope'))
 const SELF = 'ppvt_self'
 const MSIL = 'ppvt_msil'
 const CYCLES = 'reverification_cycles'
-// The PIC has completed the (latest) MSIL verification: only then are the Vendor's values shown to the PIC.
-const PIC_DONE = eq(F(`${MSIL}.verification_done`), K('Y'))
-// Row conditions (a field operand reads the row's own cell first).
-const rNg = eq(F('result'), K('NG'))
-const rCap = AND(rNg, OR(eq(F('ng_type'), K('Capacity')), eq(F('ng_type'), K('Both'))))
-const rQual = AND(rNg, OR(eq(F('ng_type'), K('Quality')), eq(F('ng_type'), K('Both'))))
-// The PIC's observation is final for MSIL-scope parts once entered; otherwise the Vendor's. "table.column" = latest row.
+// The PIC's observation is final for MSIL-scope parts once entered for the round; otherwise the Vendor's. "table.column" = latest row.
 const PIC_FINAL = AND(MSIL_SCOPE, filled(F(`${MSIL}.result`)))
 const finalOf = (col: string): CalcSpec => ({
   rules: [{ when: PIC_FINAL, value: { kind: 'operand', operand: F(`${MSIL}.${col}`) } }],
@@ -511,129 +733,128 @@ const finalOf = (col: string): CalcSpec => ({
 const fNg = eq(F('final_ppvt_result'), K('NG'))
 const fCap = AND(fNg, OR(eq(F('final_ng_type'), K('Capacity')), eq(F('final_ng_type'), K('Both'))))
 const fQual = AND(fNg, OR(eq(F('final_ng_type'), K('Quality')), eq(F('final_ng_type'), K('Both'))))
-const CASE_CLOSED = anyRow(CYCLES, eq(F('case_status'), K('Closed')))
-// Re-verification shows once the PPVT is NG, and stays (with its cycles) while a Re-PPVT is being redone.
-const CYCLES_ON = OR(fNg, anyRow(CYCLES, filled(F('requirement'))))
-// A cycle with an action to carry out (Re-PPVT or Countermeasure verification) — not "OK as it is" — asks for dates.
+// Row conditions (a field operand reads the row's own cell first). The PIC's row: its own NG.
+const rNg = eq(F('result'), K('NG'))
+const rCap = AND(rNg, OR(eq(F('ng_type'), K('Capacity')), eq(F('ng_type'), K('Both'))))
+const rQual = AND(rNg, OR(eq(F('ng_type'), K('Quality')), eq(F('ng_type'), K('Both'))))
+// The Vendor's row: its own NG, or the round's final NG (the PIC found NG where the Vendor said OK: the Vendor still owes
+// the NG type, plans and target dates). Earlier rounds are always NG rounds, so this never opens empty cells there.
+const vNg = OR(rNg, fNg)
+const vCap = AND(vNg, OR(eq(F('ng_type'), K('Capacity')), eq(F('ng_type'), K('Both'))))
+const vQual = AND(vNg, OR(eq(F('ng_type'), K('Quality')), eq(F('ng_type'), K('Both'))))
+// The PIC's classification asks the Vendor for dates when there is an action to carry out (not "OK As It Is").
 const ACTING = OR(eq(F('requirement'), K('Re-PPVT')), eq(F('requirement'), K('Countermeasure Verification')))
-// Stage 7: the latest cycle closed as Open starts the next one; with Re-PPVT the PPVT itself is done again.
-const CYCLE_OPEN = eq(F(`${CYCLES}.case_status`), K('Open'))
-const RE_PPVT = AND(CYCLE_OPEN, eq(F(`${CYCLES}.requirement`), K('Re-PPVT')))
+// The round is complete and NG: the Vendor gave its target date(s), and for MSIL scope the PIC has checked → Re-PPVT.
+const NEW_ROUND = AND(fNg, filled(F('next_ppvt_target')), OR(ne(F('msil_scope'), K('MSIL scope')), filled(F(`${MSIL}.result`))))
+const CASE_CLOSED = eq(F('ppvt_case_status'), K('Closed'))
 const show = (when: ConditionNode): FieldRule[] => [{ when, action: 'show' }]
-const shortage: TableColumn = {
-  key: 'shortage', label: 'Shortage / day', type: 'text', enteredBy: 'System', showRule: rCap,
+const shortageOf = (when: ConditionNode): TableColumn => ({
+  key: 'shortage', label: 'Shortage / day', type: 'text', enteredBy: 'System', showRule: when,
   calc: { rules: [{ when: gt(F('volume'), F('capacity_observed')), value: { kind: 'math', op: '-', left: F('volume'), right: F('capacity_observed') } }, { when: AND(filled(F('volume')), filled(F('capacity_observed'))), value: val('No shortage') }] }
-}
-// Stages 2–4 · the Vendor's PPVT (one entry per PPVT; a Re-PPVT adds the next one).
+})
+const countOf = (table: string): CalcSpec => ({ rules: [], else: { kind: 'aggregate', fn: 'count', sources: [{ table }] } })
+// Stages 2–4 · the Vendor's PPVT, one row per round (the Re-PPVT rows start with their due date).
 const SELF_COLS: TableColumn[] = [
+  { key: 'due_date', label: 'Re-PPVT due date', type: 'date', enteredBy: 'System', autoFill: { from: 'field', key: 'next_ppvt_target' }, showRule: filled(F('due_date')) },
   { key: 'volume', label: 'PPVT volume / day', type: 'number', required: true },
-  { key: 'target_date', label: 'PPVT target date', type: 'date', required: true },
+  { key: 'target_date', label: 'PPVT target date', type: 'date', required: true, showRule: blank(F('due_date')) },
   { key: 'result', label: 'PPVT OK / NG', type: 'dropdown', options: ['OK', 'NG'], required: true },
-  { key: 'ng_remark', label: 'NG remark', type: 'longText', showRule: rNg, requiredRule: rNg },
-  { key: 'ng_type', label: 'If NG: Quality or Capacity NG', type: 'dropdown', options: NG_TYPES, showRule: rNg, requiredRule: rNg },
-  { key: 'capacity_issue', label: 'Capacity NG issue', type: 'longText', showRule: rCap, requiredRule: rCap },
-  { key: 'capacity_observed', label: 'Capacity observed / day (actual volume / 16 hrs at 80% efficiency)', type: 'number', showRule: rCap, requiredRule: rCap },
-  shortage,
-  { key: 'capacity_action_plan', label: 'Capacity action plan', type: 'longText', showRule: rCap, requiredRule: rCap },
-  { key: 'capacity_target_date', label: 'Capacity target date', type: 'date', showRule: rCap, requiredRule: rCap },
-  { key: 'quality_issue', label: 'Quality issue', type: 'longText', showRule: rQual, requiredRule: rQual },
-  { key: 'quality_action_plan', label: 'Quality action plan', type: 'longText', showRule: rQual, requiredRule: rQual },
-  { key: 'rejection_pct', label: 'Rejection %', type: 'number', showRule: rQual, requiredRule: rQual },
-  { key: 'quality_target_date', label: 'Quality target date', type: 'date', showRule: rQual, requiredRule: rQual }
+  { key: 'ng_remark', label: 'NG remark', type: 'longText', showRule: vNg, requiredRule: vNg },
+  { key: 'ng_type', label: 'If NG: Quality or Capacity NG', type: 'dropdown', options: NG_TYPES, showRule: vNg, requiredRule: vNg },
+  { key: 'capacity_issue', label: 'Capacity NG issue', type: 'longText', showRule: vCap, requiredRule: vCap },
+  { key: 'capacity_observed', label: 'Capacity observed / day (actual volume / 16 hrs at 80% efficiency)', type: 'number', showRule: vCap, requiredRule: vCap },
+  shortageOf(vCap),
+  { key: 'capacity_action_plan', label: 'Capacity action plan', type: 'longText', showRule: vCap, requiredRule: vCap },
+  { key: 'capacity_target_date', label: 'Capacity target date', type: 'date', showRule: vCap, requiredRule: vCap },
+  { key: 'quality_issue', label: 'Quality issue', type: 'longText', showRule: vQual, requiredRule: vQual },
+  { key: 'quality_action_plan', label: 'Quality action plan', type: 'longText', showRule: vQual, requiredRule: vQual },
+  { key: 'rejection_pct', label: 'Rejection %', type: 'number', showRule: vQual, requiredRule: vQual },
+  { key: 'quality_target_date', label: 'Quality target date', type: 'date', showRule: vQual, requiredRule: vQual }
 ]
-// Stage 5 · the PIC's own observation (MSIL scope); the action plans and target dates stay the Vendor's (stages 3–4).
+// Stage 5 · the PIC's own PPVT in the round (MSIL scope); the plans and target dates stay the Vendor's.
 const MSIL_COLS: TableColumn[] = [
   { key: 'volume', label: 'PPVT volume / day', type: 'number', required: true },
   { key: 'result', label: 'PPVT OK / NG', type: 'dropdown', options: ['OK', 'NG'], required: true },
   { key: 'ng_type', label: 'If NG: Quality or Capacity NG', type: 'dropdown', options: NG_TYPES, showRule: rNg, requiredRule: rNg },
   { key: 'capacity_issue', label: 'Capacity NG issue', type: 'longText', showRule: rCap },
   { key: 'capacity_observed', label: 'Capacity observed / day (actual volume / 16 hrs at 80% efficiency)', type: 'number', showRule: rCap, requiredRule: rCap },
-  shortage,
-  { key: 'quality_issue', label: 'Quality issue', type: 'longText', showRule: rQual, requiredRule: rQual },
-  { key: 'rejection_pct', label: 'Rejection %', type: 'number', showRule: rQual, requiredRule: rQual },
-  { key: 'verification_done', label: 'PIC verification complete (show the comparison with the Vendor’s values)', type: 'dropdown', options: ['Y', 'N'] }
+  shortageOf(rCap),
+  { key: 'quality_issue', label: 'Quality issue', type: 'longText', showRule: rQual },
+  { key: 'rejection_pct', label: 'Rejection %', type: 'number', showRule: rQual, requiredRule: rQual }
 ]
 const PPVT: PpFieldSpec[] = [
   // 1 · Part setup (PIC, part no., part name and vendor head the form).
   { k: 'qa_department', l: 'QA department', t: 'text', by: 'System', src: 'calculated', vendor: true, section: P1, calc: { rules: [], else: { kind: 'operand', operand: { kind: 'part', attr: 'section' } } } },
   { k: 'sc', l: 'SC', t: 'text', by: 'System', src: 'calculated', vendor: true, section: P1, calc: { rules: [], else: { kind: 'operand', operand: { kind: 'part', attr: 'attrs.supply_chain_dept' } } } },
   { k: 'msil_scope', l: 'MSIL scope or Vendor scope', t: 'dropdown', o: ['Vendor scope', 'MSIL scope'], by: 'PIC', section: P1, dash: true, list: true },
-  // 2–4 · The Vendor's PPVT. Hidden from the PIC while the PIC checks an MSIL-scope part blind. A Re-PPVT (stage 7)
-  // adds the next entry and returns the form to the Vendor; earlier entries stay read-only with their history.
+  // Rounds (calculated, not shown): how many PPVT rounds there are, and when the next Re-PPVT is due.
+  { k: 'ppvt_rows', l: 'PPVT rounds', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: countOf(SELF) },
+  { k: 'cycle_rows', l: 'Classified rounds', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: countOf(CYCLES) },
+  {
+    k: 'next_ppvt_target', l: 'Next Re-PPVT due date', t: 'date', by: 'System', src: 'calculated', hidden: true,
+    calc: {
+      rules: [
+        { when: AND(filled(F(`${SELF}.capacity_target_date`)), OR(blank(F(`${SELF}.quality_target_date`)), gt(F(`${SELF}.capacity_target_date`), F(`${SELF}.quality_target_date`)))), value: { kind: 'operand', operand: F(`${SELF}.capacity_target_date`) } },
+        { when: filled(F(`${SELF}.quality_target_date`)), value: { kind: 'operand', operand: F(`${SELF}.quality_target_date`) } }
+      ],
+      else: val('')
+    }
+  },
+  // 2–4 · The Vendor's PPVT: one card per round. Any NG → the next round (Re-PPVT), due on the Vendor's latest target date.
   {
     k: SELF, l: 'PPVT details — Vendor', t: 'table', by: 'Vendor', val: true, section: P2, maxRows: 1, logRows: true, layout: 'form', rowNoun: 'PPVT',
-    lockEarlierRows: true, nextRow: { when: RE_PPVT, sendBack: 'Re-PPVT: enter the fresh PPVT results' },
-    hiddenFrom: { roles: ['PIC'], when: AND(MSIL_SCOPE, ne(F(`${MSIL}.verification_done`), K('Y'))) },
+    lockEarlierRows: true, groupTitles: { first: 'PPVT', next: 'Re-PPVT {n}' },
+    nextRow: { when: NEW_ROUND, sendBack: 'Re-PPVT: the PPVT is NG — do the Re-PPVT by the due date and enter the fresh results.' },
     cols: SELF_COLS
   },
   {
     k: 'ppvt_status', l: 'PPVT status', t: 'dropdown', o: ['Not Done', 'Done'], by: 'System', src: 'calculated', vendor: true, dash: true, list: true, section: P2,
     calc: { rules: [{ when: filled(F(`${SELF}.result`)), value: val('Done') }], else: val('Not Done') }
   },
-  // 5 · MSIL PIC verification (MSIL scope only). Never shown to the Vendor. A Re-PPVT adds the PIC's next check too.
+  // 5 · The PIC's own PPVT in each round (MSIL scope only). Never shown to the Vendor.
   {
-    k: MSIL, l: 'PPVT details — MSIL PIC verification', t: 'table', by: 'PIC', section: P5, maxRows: 1, logRows: true, layout: 'form', rowNoun: 'verification',
-    lockEarlierRows: true, nextRow: { when: AND(MSIL_SCOPE, RE_PPVT) },
+    k: MSIL, l: 'PPVT — MSIL PIC check', t: 'table', by: 'PIC', section: P2, maxRows: 1, logRows: true, layout: 'form', rowNoun: 'check',
+    lockEarlierRows: true, nextRow: { when: AND(MSIL_SCOPE, NEW_ROUND) }, showUnderGroupsOf: SELF, groupOffset: 0, compareWith: SELF,
     hiddenFrom: { roles: ['Vendor'] },
-    // Not mandatory: the PIC sets the scope first and verifies after the Vendor's PPVT (the case cannot close on OK
-    // until the PIC's verification is complete — see the case status).
     frules: [...show(MSIL_SCOPE), { when: MSIL_SCOPE, action: 'makeEditable' }],
     cols: MSIL_COLS
   },
+  // 6 · The PIC's classification of each NG round (internal; the Vendor sees only the dates it gives).
   {
-    k: 'vendor_vs_pic', l: 'Vendor vs PIC', t: 'comparison', by: 'System', section: P5, hiddenFrom: { roles: ['Vendor'] }, frules: show(AND(MSIL_SCOPE, PIC_DONE)),
-    compare: {
-      leftLabel: 'Vendor', rightLabel: 'PIC (final)',
-      pairs: [
-        { label: 'PPVT volume / day', left: `${SELF}.volume`, right: `${MSIL}.volume` },
-        { label: 'PPVT OK / NG', left: `${SELF}.result`, right: `${MSIL}.result` },
-        { label: 'NG type', left: `${SELF}.ng_type`, right: `${MSIL}.ng_type` },
-        { label: 'Capacity NG issue', left: `${SELF}.capacity_issue`, right: `${MSIL}.capacity_issue` },
-        { label: 'Capacity observed / day', left: `${SELF}.capacity_observed`, right: `${MSIL}.capacity_observed` },
-        { label: 'Shortage / day', left: `${SELF}.shortage`, right: `${MSIL}.shortage` },
-        { label: 'Quality issue', left: `${SELF}.quality_issue`, right: `${MSIL}.quality_issue` },
-        { label: 'Rejection %', left: `${SELF}.rejection_pct`, right: `${MSIL}.rejection_pct` }
-      ]
-    }
-  },
-  {
-    k: 'vendor_accuracy', l: 'Vendor accuracy %', t: 'percent', by: 'System', src: 'calculated', dash: true, section: P5, hiddenFrom: { roles: ['Vendor'] }, frules: show(AND(MSIL_SCOPE, PIC_DONE)),
-    calc: { rules: [{ when: AND(MSIL_SCOPE, PIC_DONE), value: { kind: 'matchPct', pairs: (['volume', 'result', 'ng_type', 'capacity_issue', 'capacity_observed', 'shortage', 'quality_issue', 'rejection_pct'] as const).map((c) => [`${SELF}.${c}`, `${MSIL}.${c}`] as [string, string]) } }] }
-  },
-  // Final values: the PIC's for MSIL-scope parts (once entered), else the Vendor's; latest entry. Not shown to the Vendor.
-  { k: 'final_ppvt_result', l: 'Final PPVT result', t: 'dropdown', o: ['OK', 'NG'], by: 'System', src: 'calculated', dash: true, list: true, section: P5, hiddenFrom: { roles: ['Vendor'] }, calc: finalOf('result') },
-  { k: 'final_ng_type', l: 'Final NG type', t: 'dropdown', o: NG_TYPES, by: 'System', src: 'calculated', dash: true, section: P5, hiddenFrom: { roles: ['Vendor'] }, calc: finalOf('ng_type'), frules: show(fNg) },
-  { k: 'final_shortage_per_day', l: 'Final shortage / day', t: 'text', by: 'System', src: 'calculated', dash: true, section: P5, hiddenFrom: { roles: ['Vendor'] }, calc: finalOf('shortage'), frules: show(fCap) },
-  // 6–7 · Re-verification, one card per cycle (only if NG). PIC: requirement, current status, categories, Open / Closed.
-  // Vendor: implementation dates, target date (if pending), final date for closure. "OK As It Is" needs no dates.
-  // Open → the next cycle starts (earlier cycles read-only, each with its history); Closed → the form is read-only.
-  {
-    k: CYCLES, l: 'Re-verification cycles (PPVT NG)', t: 'table', by: 'PIC', alsoBy: ['Vendor'], vendor: true, section: P6, logRows: true, layout: 'form', rowNoun: 'cycle', maxRows: 1,
-    lockEarlierRows: true, nextRow: { when: CYCLE_OPEN },
-    frules: [...show(CYCLES_ON), { when: CYCLES_ON, action: 'makeEditable' }],
+    k: CYCLES, l: 'PIC classification', t: 'table', by: 'PIC', alsoBy: ['Vendor'], vendor: true, section: P2, logRows: true, layout: 'form', rowNoun: 'classification', maxRows: 1,
+    lockEarlierRows: true, showUnderGroupsOf: SELF, groupOffset: 0,
+    // A row for every NG round (round n ↔ row n).
+    nextRow: { when: AND(fNg, lt(F('cycle_rows'), F('ppvt_rows'))) },
+    // The Vendor sees this table only for its dates, i.e. once the PIC asks for an action (not "OK As It Is").
+    hiddenFrom: { roles: ['Vendor'], when: AND(ne(F(`${CYCLES}.requirement`), K('Re-PPVT')), ne(F(`${CYCLES}.requirement`), K('Countermeasure Verification'))) },
+    frules: [...show(OR(fNg, filled(F(CYCLES)))), { when: OR(fNg, filled(F(CYCLES))), action: 'makeEditable' }],
     cols: [
-      { key: 'requirement', label: 'Requirement (Re-PPVT / Countermeasure Verification / OK As It Is)', type: 'dropdown', options: ['Re-PPVT', 'Countermeasure Verification', 'OK As It Is'], enteredBy: 'PIC', required: true },
-      { key: 'current_status', label: 'Current status (description)', type: 'longText', enteredBy: 'PIC' },
-      { key: 'capacity_cm_category', label: 'Capacity NG c/m category', type: 'dropdown', options: ['Additional facility installed', 'Additional working hours (not 3 shifts)', 'Three-shift working'], enteredBy: 'PIC', showRule: AND(fCap, ACTING) },
+      { key: 'requirement', label: 'Requirement (Re-PPVT / Countermeasure Verification / OK As It Is)', type: 'dropdown', options: ['Re-PPVT', 'Countermeasure Verification', 'OK As It Is'], enteredBy: 'PIC', hiddenFromVendor: true },
+      { key: 'current_status', label: 'Current status (description)', type: 'longText', enteredBy: 'PIC', hiddenFromVendor: true },
+      { key: 'capacity_cm_category', label: 'Capacity NG c/m category', type: 'dropdown', options: ['Additional facility installed', 'Additional working hours (not 3 shifts)', 'Three-shift working'], enteredBy: 'PIC', hiddenFromVendor: true, showRule: AND(fCap, ACTING) },
       { key: 'capacity_impl_date', label: 'Implementation date for capacity NG c/m', type: 'date', enteredBy: 'Vendor', showRule: AND(fCap, ACTING) },
-      { key: 'quality_concern_category', label: 'Quality NG concern category', type: 'dropdown', options: ['Part correction', 'Process correction', 'Both'], enteredBy: 'PIC', showRule: AND(fQual, ACTING) },
+      { key: 'quality_concern_category', label: 'Quality NG concern category', type: 'dropdown', options: ['Part correction', 'Process correction', 'Both'], enteredBy: 'PIC', hiddenFromVendor: true, showRule: AND(fQual, ACTING) },
       { key: 'quality_impl_date', label: 'Implementation date for quality NG c/m', type: 'date', enteredBy: 'Vendor', showRule: AND(fQual, ACTING) },
       { key: 'target_date_if_pending', label: 'Target date (if pending)', type: 'date', enteredBy: 'Vendor', showRule: ACTING },
-      { key: 'final_closure_date', label: 'Final date for closure', type: 'date', enteredBy: 'Vendor', showRule: ACTING },
-      { key: 'case_status', label: 'Current status for PPVT NG case (Open / Closed)', type: 'dropdown', options: ['Open', 'Closed'], enteredBy: 'PIC', required: true }
+      { key: 'final_closure_date', label: 'Final date for closure', type: 'date', enteredBy: 'Vendor', showRule: ACTING }
     ]
   },
-  // Closure.
   {
-    k: 'ppvt_case_status', l: 'PPVT case status', t: 'dropdown', o: ['Not done', 'Open', 'Closed'], by: 'System', src: 'calculated', vendor: true, dash: true, list: true, section: P6,
+    k: 'vendor_accuracy', l: 'Vendor accuracy %', t: 'percent', by: 'System', src: 'calculated', dash: true, section: P5, hiddenFrom: { roles: ['Vendor'] }, frules: show(PIC_FINAL),
+    calc: { rules: [{ when: PIC_FINAL, value: { kind: 'matchPct', pairs: (['volume', 'result', 'ng_type', 'capacity_issue', 'capacity_observed', 'shortage', 'quality_issue', 'rejection_pct'] as const).map((c) => [`${SELF}.${c}`, `${MSIL}.${c}`] as [string, string]) } }] }
+  },
+  // Final values of the latest round: the PIC's for MSIL-scope parts (once entered), else the Vendor's. Not shown to the
+  // Vendor — except the NG type when the PIC found NG where the Vendor said OK (the Vendor then plans against it).
+  { k: 'final_ppvt_result', l: 'Final PPVT result', t: 'dropdown', o: ['OK', 'NG'], by: 'System', src: 'calculated', dash: true, list: true, section: P5, hiddenFrom: { roles: ['Vendor'] }, calc: finalOf('result') },
+  { k: 'final_ng_type', l: 'MSIL check: NG type', t: 'dropdown', o: NG_TYPES, by: 'System', src: 'calculated', vendor: true, dash: true, section: P5, hiddenFrom: { roles: ['Vendor'], when: OR(ne(F(`${SELF}.result`), K('OK')), ne(F('final_ppvt_result'), K('NG'))) }, calc: finalOf('ng_type'), frules: show(fNg) },
+  { k: 'final_shortage_per_day', l: 'Final shortage / day', t: 'text', by: 'System', src: 'calculated', dash: true, section: P5, hiddenFrom: { roles: ['Vendor'] }, calc: finalOf('shortage'), frules: show(fCap) },
+  // Closure: OK (for MSIL scope: the PIC's) closes the case; otherwise it stays Open while rounds continue.
+  {
+    k: 'ppvt_case_status', l: 'PPVT case status', t: 'dropdown', o: ['Not done', 'Open', 'Closed'], by: 'System', src: 'calculated', vendor: true, dash: true, list: true, section: P5,
     calc: {
       rules: [
-        { when: CASE_CLOSED, value: val('Closed') },
-        // A Re-PPVT being redone: the case stays Open while the fresh results are awaited.
-        { when: AND(blank(F('final_ppvt_result')), anyRow(CYCLES, filled(F('requirement')))), value: val('Open') },
-        { when: blank(F('final_ppvt_result')), value: val('Not done') },
-        // OK closes the case — for an MSIL-scope part only once the PIC's verification is in.
-        { when: AND(eq(F('final_ppvt_result'), K('OK')), OR(ne(F('msil_scope'), K('MSIL scope')), PIC_DONE)), value: val('Closed') }
+        { when: AND(eq(F('final_ppvt_result'), K('OK')), OR(ne(F('msil_scope'), K('MSIL scope')), filled(F(`${MSIL}.result`)))), value: val('Closed') },
+        { when: AND(blank(F('final_ppvt_result')), lt(F('ppvt_rows'), K(2))), value: val('Not done') }
       ],
       else: val('Open')
     }
@@ -642,44 +863,20 @@ const PPVT: PpFieldSpec[] = [
 const PPVT_CONFIG: PpActivityConfig = {
   name: 'PPVT confirmation',
   fields: PPVT,
-  // A cycle marked Closed completes the case: the whole form becomes read-only.
+  // A closed case (OK) is complete: the whole form becomes read-only.
   lockWhen: CASE_CLOSED,
+  approveWhen: ne(F('ppvt_case_status'), K('Open')),
+  // The PIC found NG where the Vendor said OK: the form goes back to the Vendor for the NG type, plans and target dates.
+  sendBackWhen: { when: AND(PIC_FINAL, fNg, eq(F(`${SELF}.result`), K('OK')), blank(F('next_ppvt_target'))), comment: 'MSIL PPVT check found NG: give the NG type, action plan and target date(s), then submit.' },
   testScenarios: [
-    {
-      id: 'pv-1', name: '1 · Vendor scope, PPVT OK → Done and closed; no NG columns', mrd: '2027-01-15', today: '2026-11-30',
-      input: { msil_scope: 'Vendor scope', ppvt_self: [{ volume: 675, target_date: '2026-11-20', result: 'OK' }] },
-      expect: { values: { ppvt_status: 'Done', ppvt_case_status: 'Closed', final_ppvt_result: 'OK' }, hidden: ['reverification_cycles', 'ppvt_msil'] }
-    },
-    {
-      id: 'pv-2', name: '2 · NG Both: shortage 675 − 600 = 75 in the row; re-verification opens', mrd: '2027-01-15', today: '2026-11-30',
-      input: { ppvt_self: [{ volume: 675, result: 'NG', ng_type: 'Both', capacity_observed: 600 }] },
-      expect: { values: { 'ppvt_self.shortage': 75, ppvt_status: 'Done', ppvt_case_status: 'Open', final_ng_type: 'Both' }, visible: ['reverification_cycles'] }
-    },
-    {
-      id: 'pv-3', name: '3 · Capacity observed ≥ volume → "No shortage"', mrd: '2027-01-15', today: '2026-11-30',
-      input: { ppvt_self: [{ volume: 600, result: 'NG', ng_type: 'Capacity', capacity_observed: 650 }] },
-      expect: { values: { 'ppvt_self.shortage': 'No shortage' } }
-    },
-    {
-      id: 'pv-4', name: '4 · MSIL scope: Vendor says OK, PIC finds Capacity NG → PIC is final; comparison and accuracy', mrd: '2027-01-15', today: '2026-11-30',
-      input: { msil_scope: 'MSIL scope', ppvt_self: [{ volume: 675, result: 'OK' }], ppvt_msil: [{ volume: 675, result: 'NG', ng_type: 'Capacity', capacity_issue: 'One press', capacity_observed: 540, verification_done: 'Y' }] },
-      expect: { values: { final_ppvt_result: 'NG', final_ng_type: 'Capacity', 'ppvt_msil.shortage': 135, final_shortage_per_day: 135, vendor_accuracy: 17, ppvt_case_status: 'Open' }, visible: ['vendor_vs_pic', 'reverification_cycles'] }
-    },
-    {
-      id: 'pv-5', name: '5 · A cycle marked Closed closes the case', mrd: '2027-01-15', today: '2026-11-30',
-      input: { ppvt_self: [{ volume: 675, result: 'NG', ng_type: 'Quality' }], reverification_cycles: [{ requirement: 'Countermeasure Verification', current_status: 'Verified and OK', quality_concern_category: 'Process correction', case_status: 'Closed' }] },
-      expect: { values: { ppvt_case_status: 'Closed' } }
-    },
-    {
-      id: 'pv-6', name: '6 · MSIL scope: the PIC enters blind (Vendor values hidden from the PIC until verification complete); the Vendor never sees the PIC values', mrd: '2027-01-15', today: '2026-11-30',
-      input: { msil_scope: 'MSIL scope', ppvt_self: [{ volume: 675, target_date: '2026-11-20', result: 'OK' }], ppvt_msil: [{ volume: 600, result: 'NG', ng_type: 'Capacity', capacity_observed: 500 }] },
-      expect: { values: { final_ppvt_result: 'NG', ppvt_case_status: 'Open' }, hidden: ['vendor_vs_pic', 'vendor_accuracy'] }
-    },
-    {
-      id: 'pv-7', name: '7 · NG remark and NG type only when NG; OK needs neither', mrd: '2027-01-15', today: '2026-11-30',
-      input: { ppvt_self: [{ volume: 675, target_date: '2026-11-20', result: 'OK' }] },
-      expect: { values: { ppvt_case_status: 'Closed', ppvt_status: 'Done' }, hidden: ['reverification_cycles'] }
-    }
+    { id: 'pv-1', name: '1 · Vendor scope, PPVT OK → Done and closed; no NG columns, no classification', mrd: '2027-01-15', today: '2026-11-30', input: { msil_scope: 'Vendor scope', ppvt_self: [{ volume: 675, target_date: '2026-11-20', result: 'OK' }] }, expect: { values: { ppvt_status: 'Done', ppvt_case_status: 'Closed', final_ppvt_result: 'OK' }, hidden: ['reverification_cycles', 'ppvt_msil'] } },
+    { id: 'pv-2', name: '2 · NG Both: shortage 675 − 600 = 75; the PIC classification opens; case Open', mrd: '2027-01-15', today: '2026-11-30', input: { ppvt_self: [{ volume: 675, result: 'NG', ng_type: 'Both', capacity_observed: 600 }] }, expect: { values: { 'ppvt_self.shortage': 75, ppvt_status: 'Done', ppvt_case_status: 'Open', final_ng_type: 'Both' }, visible: ['reverification_cycles'] } },
+    { id: 'pv-3', name: '3 · Capacity observed ≥ volume → "No shortage"', mrd: '2027-01-15', today: '2026-11-30', input: { ppvt_self: [{ volume: 600, result: 'NG', ng_type: 'Capacity', capacity_observed: 650 }] }, expect: { values: { 'ppvt_self.shortage': 'No shortage' } } },
+    { id: 'pv-4', name: '4 · The next Re-PPVT is due on the later of the capacity and quality target dates', mrd: '2027-01-15', today: '2026-11-30', input: { ppvt_self: [{ volume: 675, result: 'NG', ng_type: 'Both', capacity_target_date: '2026-12-10', quality_target_date: '2026-12-20' }] }, expect: { values: { next_ppvt_target: '2026-12-20' } } },
+    { id: 'pv-5', name: '5 · MSIL scope: Vendor OK, PIC NG → the PIC decides: NG, case Open', mrd: '2027-01-15', today: '2026-11-30', input: { msil_scope: 'MSIL scope', ppvt_self: [{ volume: 675, result: 'OK' }], ppvt_msil: [{ volume: 600, result: 'NG', ng_type: 'Capacity', capacity_observed: 600 }] }, expect: { values: { final_ppvt_result: 'NG', final_ng_type: 'Capacity', ppvt_case_status: 'Open' }, visible: ['reverification_cycles', 'ppvt_msil'] } },
+    { id: 'pv-6', name: '6 · MSIL scope: Vendor NG, PIC OK → the PIC decides: closed', mrd: '2027-01-15', today: '2026-11-30', input: { msil_scope: 'MSIL scope', ppvt_self: [{ volume: 675, result: 'NG', ng_type: 'Quality' }], ppvt_msil: [{ volume: 675, result: 'OK' }] }, expect: { values: { final_ppvt_result: 'OK', ppvt_case_status: 'Closed' } } },
+    { id: 'pv-7', name: '7 · Re-PPVT round OK → closed', mrd: '2027-01-15', today: '2026-11-30', input: { ppvt_self: [{ volume: 675, result: 'NG', ng_type: 'Quality', quality_target_date: '2026-12-10' }, { due_date: '2026-12-10', volume: 675, result: 'OK' }], reverification_cycles: [{ requirement: 'Re-PPVT' }] }, expect: { values: { final_ppvt_result: 'OK', ppvt_case_status: 'Closed', ppvt_rows: 2 } } },
+    { id: 'pv-8', name: '8 · Re-PPVT round started, not done yet → case Open', mrd: '2027-01-15', today: '2026-11-30', input: { ppvt_self: [{ volume: 675, result: 'NG', ng_type: 'Quality', quality_target_date: '2026-12-10' }, { due_date: '2026-12-10' }], reverification_cycles: [{ requirement: 'OK As It Is' }] }, expect: { values: { ppvt_case_status: 'Open', ppvt_status: 'Not Done' } } }
   ] as TestScenario[]
 }
 
@@ -695,12 +892,24 @@ const sheetFields = (id: string) => EPMP_ACTIVITIES.find((a) => a.id === id)?.fi
 const vendorSees = (specs: PpFieldSpec[], keys: string[] | 'all'): PpFieldSpec[] =>
   specs.map((s) => (keys === 'all' || keys.includes(s.k) ? { ...s, vendor: true } : s))
 
+/** `end` must be on or after `start` (both date fields of the form). */
+function endAfterStart(id: string, end: string, start: string, endLabel: string, startLabel: string, severity: 'block' | 'warn' = 'block'): ValidationRule {
+  return { id, scope: 'fields', left: [], op: '>=', right: [], type: 'compare', field: end, compareTo: F(start), message: `${endLabel} must be on or after ${startLabel}`, severity }
+}
 export const PP_FIELD_CONFIG: Record<string, PpActivityConfig> = {
   'pp-9': PP9_CONFIG,
   // OTOP status: the OT pattern (vendor dates, system status, PIC may turn it Non-OTOP, reasons table, E-Doc).
   'mpp-1': MPP1_CONFIG,
   'pp-1': { fields: vendorSees(PP1, 'all') },
-  'pp-2': { name: 'Spec meeting confirmation', fields: PP2, vendorTimeline: true },
+  // An end date is never before its start date (client point 181); system-fed actuals only warn.
+  'pp-2': {
+    name: 'Spec meeting confirmation', fields: PP2, vendorTimeline: true,
+    validationRules: [
+      endAfterStart('pp2-plan', 'planned_finish_date', 'planned_start_date', 'Planned finish date', 'Planned start date'),
+      endAfterStart('pp2-sap', 'sap_actual_end_date', 'actual_start_date', 'SAP actual end date', 'Actual start date', 'warn'),
+      endAfterStart('pp2-enovia', 'enovia_actual_end_date', 'actual_start_date', 'Enovia actual end date', 'Actual start date', 'warn')
+    ]
+  },
   // Agree + Disagree + Not applicable must equal Total for every SOR category.
   'pp-3': { fields: vendorSees(PP3, []), validationRules: [{ id: 'pp3-sum', scope: { tableField: 'sor_categories' }, left: ['agree', 'disagree', 'not_applicable'], op: '=', right: ['total'] }] },
   'pp-4': { fields: PP4 },
@@ -712,12 +921,18 @@ export const PP_FIELD_CONFIG: Record<string, PpActivityConfig> = {
     validationRules: [{
       // The message is generated with the numbers, e.g. "Accepted + Rejected by Engineering + Pending reply from Engineering (13) must equal Count of Mizenboshi points (14)".
       id: 'pp6-sum', scope: 'fields', left: [`${MIZ_TABLE}.accepted`, `${MIZ_TABLE}.rejected`, `${MIZ_TABLE}.pending`], op: '=', right: ['count_of_mizenboshi_items']
-    }]
+    },
+    endAfterStart('pp6-plan', 'planned_end_date', 'planned_start_date', 'Planned end date', 'Planned start date'),
+    endAfterStart('pp6-actual', 'actual_end_date', 'actual_start_date', 'Actual end date', 'Actual start date')]
   },
   // Parts list with deviations & special parts list: no input screen (data-only for now), PP and MPP.
   'pp-16': { fields: asDataOnly(sheetFields('pp-16')) },
   'mpp-11': { fields: asDataOnly(sheetFields('mpp-11')) },
-  'mpp-5': { fields: MPP5, showApplicability: true },
+  'mpp-5': {
+    fields: MPP5, showApplicability: true,
+    sendBackWhen: { when: AUDIT_VENDOR_NEEDED, comment: 'Process audit NG: give the action plan and target date for each open observation, or your closure comment and judgment for each carried one, then submit.' },
+    approveWhen: ne(F('audit_case_status'), K('Open'))
+  },
   // Homologation marking confirmation: same configuration under MPP and under Pilot / SOP (camera inspection).
   'mpp-7': HOMOLOG_CONFIG,
   'sop-9': HOMOLOG_CONFIG,
@@ -727,19 +942,12 @@ export const PP_FIELD_CONFIG: Record<string, PpActivityConfig> = {
   // OK parameters cannot exceed the total.
   'pp-10': { fields: vendorSees(PP10, 'all'), validationRules: [{ id: 'pp10-ok', scope: 'fields', left: ['ok_parameters'], op: '<=', right: ['total_parameters'] }] },
   'pp-11': {
-    fields: vendorSees(PP11, ['inspection_target_date', 'inspection_actual_date', 'inspection_completed', 'evidence_attachment', 'inspection_status', 'ng_rows']),
-    trackNgRounds: true,
+    fields: vendorSees(PP11, ['first_inspection', 'ng_rows', 'reinspection']),
     // Its own delay reason: the generic pop-up is off.
     delayPopup: false,
-    groupReviews: [
-      {
-        id: 'ng-correction', label: 'NG details and correction timeline', section: PI_NG, fillerRole: 'Vendor', reviewerRole: 'PIC',
-        opensWhen: IS_NG, lockOnAccept: true, rejectCommentRequired: true, escalateAfter: 3, escalateTo: 'SIC', partialFields: ['ng_rows'],
-        // Re-verification opens once the PIC accepts the NG rows; NG again → a new cycle: fresh NG details, review, re-verification.
-        onAccept: { showFields: ['reverification_date', 'reverification_status'] },
-        repeat: { when: eq(F('reverification_status'), K('NG')), clearFields: ['reverification_date', 'reverification_status'] }
-      }
-    ],
+    sendBackWhen: { when: VENDOR_NEEDED, comment: 'Correction round: give the correction timeline and action plan for each NG point (add your own NG points too), then submit.' },
+    // Not while the case is open (an NG still to be corrected and re-inspected).
+    approveWhen: ne(F('case_status'), K('Open')),
     deviation: {
       when: NG_BEYOND_MRD,
       title: 'Deviation — NG correction beyond MRD',
@@ -753,26 +961,26 @@ export const PP_FIELD_CONFIG: Record<string, PpActivityConfig> = {
       approvalChain: false
     },
     testScenarios: [
-      { id: 'pi-1', name: '1 · Not applicable → nothing else shown', mrd: '2026-12-01', today: '2026-11-20', input: { inspection_applicability: 'N' }, expect: { hidden: ['inspection_target_date', 'inspection_status', 'ng_rows', 'delay_reason'] } },
-      { id: 'pi-2', name: '2 · OK on time → no delay, no NG table', mrd: '2026-12-01', today: '2026-11-20', input: { inspection_applicability: 'Y', inspection_target_date: '2026-11-10', inspection_actual_date: '2026-11-08', inspection_status: 'OK' }, expect: { hidden: ['delay_reason', 'ng_rows', 'reverification_status'], deviation: false } },
-      { id: 'pi-3', name: '3 · Actual after the target date → delay reason (vendor)', mrd: '2026-12-01', today: '2026-11-20', input: { inspection_applicability: 'Y', inspection_target_date: '2026-11-10', inspection_actual_date: '2026-11-12', inspection_status: 'OK' }, expect: { visible: ['delay_reason'], mandatory: ['delay_reason'] } },
-      { id: 'pi-3b', name: '3b · No actual yet and today past the target date → delay reason', mrd: '2026-12-01', today: '2026-11-20', input: { inspection_applicability: 'Y', inspection_target_date: '2026-11-10' }, expect: { visible: ['delay_reason'] } },
-      { id: 'pi-4', name: '4 · NG, corrections within MRD → NG table + re-verification, no deviation', mrd: '2026-12-01', today: '2026-11-20', input: { inspection_applicability: 'Y', inspection_target_date: '2026-11-10', inspection_actual_date: '2026-11-08', inspection_status: 'NG', ng_rows: [{ cat: 'Dimension', obs: 'Hole offset 0.3', date: '2026-11-25' }] }, rounds: [{ groupId: 'ng-correction', decisions: ['Accept'] }], expect: { visible: ['ng_rows', 'reverification_status'], mandatory: ['ng_rows'], deviation: false, hidden: ['deviation_raised', 'e_doc_number'] } },
-      { id: 'pi-4b', name: '4b · …NG rows not yet accepted → re-verification not shown yet', mrd: '2026-12-01', today: '2026-11-20', input: { inspection_applicability: 'Y', inspection_status: 'NG', ng_rows: [{ cat: 'Dimension', obs: 'Hole offset 0.3', date: '2026-11-25' }] }, expect: { visible: ['ng_rows'], hidden: ['reverification_date', 'reverification_status'] } },
-      { id: 'pi-4c', name: '4c · …re-verification NG → cycle 2: NG details empty and required again, re-verification hidden until accepted', mrd: '2026-12-01', today: '2026-11-20', input: { inspection_applicability: 'Y', inspection_status: 'NG', ng_rows: [{ cat: 'Dimension', obs: 'Hole offset 0.3', date: '2026-11-25' }] }, rounds: [{ groupId: 'ng-correction', decisions: ['Accept'] }], afterInput: { reverification_date: '2026-11-26', reverification_status: 'NG' }, expect: { groups: { 'ng-correction': 'filling' }, visible: ['ng_rows'], mandatory: ['ng_rows'], hidden: ['reverification_status'], values: { ng_rows: '', reverification_status: '' } } },
-      { id: 'pi-4d', name: '4d · …re-verification OK → loop stays accepted, no new cycle', mrd: '2026-12-01', today: '2026-11-20', input: { inspection_applicability: 'Y', inspection_status: 'NG', ng_rows: [{ cat: 'Dimension', obs: 'Hole offset 0.3', date: '2026-11-25' }] }, rounds: [{ groupId: 'ng-correction', decisions: ['Accept'] }], afterInput: { reverification_date: '2026-11-26', reverification_status: 'OK' }, expect: { groups: { 'ng-correction': 'accepted' }, values: { reverification_status: 'OK' } } },
-      { id: 'pi-5', name: '5 · NG, one correction beyond MRD → deviation pop-up (raised? first); rows rejected once then accepted', mrd: '2026-12-01', today: '2026-11-20', input: { inspection_applicability: 'Y', inspection_target_date: '2026-11-10', inspection_actual_date: '2026-11-08', inspection_status: 'NG', ng_rows: [{ cat: 'Dimension', obs: 'Hole offset', date: '2026-11-25' }, { cat: 'Material', obs: 'Grade change', date: '2026-12-10' }] }, rounds: [{ groupId: 'ng-correction', decisions: ['Reject', 'Accept'] }], expect: { groups: { 'ng-correction': 'accepted' }, deviation: true, visible: ['deviation_raised'], mandatory: ['deviation_raised'], hidden: ['e_doc_number'], values: { correction_beyond_mrd: true } } },
-      { id: 'pi-5b', name: '5b · …deviation raised = Y → E-Doc number and approval status required', mrd: '2026-12-01', today: '2026-11-20', input: { inspection_applicability: 'Y', inspection_status: 'NG', ng_rows: [{ cat: 'Material', obs: 'Grade change', date: '2026-12-10' }], deviation_raised: 'Y' }, expect: { deviation: true, visible: ['e_doc_number', 'deviation_approval_status'], mandatory: ['e_doc_number', 'deviation_approval_status'] } }
+      { id: 'pi-1', name: '1 · Not applicable → reason required, nothing else shown', mrd: '2026-12-01', today: '2026-11-20', input: { inspection_applicability: 'N' }, expect: { visible: ['applicability_reason'], mandatory: ['applicability_reason'], hidden: ['first_inspection', 'ng_rows', 'reinspection'] } },
+      { id: 'pi-2', name: '2 · Vendor OK, PIC OK → case closed, no correction round', mrd: '2026-12-01', today: '2026-11-20', input: { inspection_applicability: 'Y', inspection_target_date: '2026-09-26', first_inspection: [{ vendor_date: '2026-09-24', ecn: 'ECN-1', vendor_status: 'OK', msil_date: '2026-09-25', msil_status: 'OK' }] }, expect: { hidden: ['ng_rows', 'reinspection', 'applicability_reason'], deviation: false, values: { inspection_status: 'OK', case_status: 'Closed', 'first_inspection.match': 'Yes' } } },
+      { id: 'pi-4', name: '4 · Vendor NG, PIC OK → the PIC decides: case closed; the vendor\'s points kept', mrd: '2026-12-01', today: '2026-11-20', input: { inspection_applicability: 'Y', first_inspection: [{ vendor_date: '2026-09-24', vendor_status: 'NG', msil_date: '2026-09-25', msil_status: 'OK' }], ng_rows: [{ round: 1, raised_by: 'Vendor', cat: 'Dimension', obs: 'Hole offset', date: '2026-10-11', plan: 'Re-cut' }] }, expect: { visible: ['ng_rows'], hidden: ['reinspection'], values: { inspection_status: 'OK', case_status: 'Closed', 'first_inspection.match': 'No' } } },
+      { id: 'pi-5', name: '5 · Vendor OK, PIC NG → round 1 opens (correction points required)', mrd: '2026-12-01', today: '2026-11-20', input: { inspection_applicability: 'Y', first_inspection: [{ vendor_date: '2026-09-24', vendor_status: 'OK', msil_date: '2026-09-25', msil_status: 'NG' }] }, expect: { visible: ['ng_rows'], mandatory: ['ng_rows'], hidden: ['reinspection'], values: { inspection_status: 'NG', case_status: 'Open', current_round: 1, round_points: 0 } } },
+      { id: 'pi-6', name: '6 · Round 1: a point not yet accepted → no re-inspection yet', mrd: '2026-12-01', today: '2026-11-20', input: { inspection_applicability: 'Y', first_inspection: [{ vendor_status: 'NG', msil_status: 'NG' }], ng_rows: [{ round: 1, raised_by: 'Vendor', cat: 'Dimension', obs: 'Hole offset', date: '2026-10-11', plan: 'Re-cut', pic_decision: 'Accept' }, { round: 1, raised_by: 'PIC', cat: 'Appearance', obs: 'Scratch', date: '2026-10-12', plan: 'Polish' }] }, expect: { hidden: ['reinspection'], values: { round_points: 2, round_open: 1, reinspection_rows: 0 } } },
+      { id: 'pi-7', name: '7 · Re-inspection 1 NG → round 2 (new points go to round 2)', mrd: '2026-12-01', today: '2026-11-20', input: { inspection_applicability: 'Y', first_inspection: [{ vendor_status: 'NG', msil_status: 'NG' }], ng_rows: [{ round: 1, raised_by: 'Vendor', cat: 'Dimension', obs: 'Hole offset', date: '2026-10-11', plan: 'Re-cut', pic_decision: 'Accept' }], reinspection: [{ vendor_date: '2026-10-12', vendor_status: 'OK', evidence: 'r1.pdf', msil_date: '2026-10-13', msil_status: 'NG' }] }, expect: { visible: ['ng_rows', 'reinspection'], values: { current_round: 2, round_points: 0, inspection_status: 'NG', case_status: 'Open', 'reinspection.match': 'No' } } },
+      { id: 'pi-7b', name: '7b · Re-inspection 1: vendor NG, PIC OK → the PIC decides: case closed', mrd: '2026-12-01', today: '2026-11-20', input: { inspection_applicability: 'Y', first_inspection: [{ vendor_status: 'NG', msil_status: 'NG' }], ng_rows: [{ round: 1, raised_by: 'Vendor', cat: 'Dimension', obs: 'Hole offset', date: '2026-10-11', plan: 'Re-cut', pic_decision: 'Accept' }], reinspection: [{ vendor_date: '2026-10-12', vendor_status: 'NG', evidence: 'r1.pdf', msil_date: '2026-10-13', msil_status: 'OK' }] }, expect: { values: { inspection_status: 'OK', case_status: 'Closed', 'reinspection.match': 'No' } } },
+      { id: 'pi-8', name: '8 · A correction timeline beyond MRD → deviation pop-up (raised? first)', mrd: '2026-12-01', today: '2026-11-20', input: { inspection_applicability: 'Y', first_inspection: [{ vendor_status: 'NG', msil_status: 'NG' }], ng_rows: [{ round: 1, raised_by: 'Vendor', cat: 'Dimension', obs: 'Hole offset', date: '2026-10-11', plan: 'Re-cut' }, { round: 1, raised_by: 'PIC', cat: 'Material', obs: 'Grade change', date: '2026-12-10', plan: 'New grade' }] }, expect: { deviation: true, visible: ['deviation_raised'], mandatory: ['deviation_raised'], hidden: ['e_doc_number'], values: { correction_beyond_mrd: true } } },
+      { id: 'pi-8b', name: '8b · …deviation raised = Yes → E-Doc number and approval status required', mrd: '2026-12-01', today: '2026-11-20', input: { inspection_applicability: 'Y', first_inspection: [{ vendor_status: 'NG', msil_status: 'NG' }], ng_rows: [{ round: 1, raised_by: 'PIC', cat: 'Material', obs: 'Grade change', date: '2026-12-10', plan: 'New grade' }], deviation_raised: 'Yes' }, expect: { deviation: true, visible: ['e_doc_number', 'deviation_approval_status'], mandatory: ['e_doc_number', 'deviation_approval_status'] } }
     ] as TestScenario[],
     canReferenceOtherActivities: true,
-    // Demo: part inspection is timed off the sub-type MRD — once under PP and again under MPP — so it splits into a
-    // PP instance and an MPP instance per part (Weld parts off the Weld MRD, Engine off Engine, others off Assembly).
+    // Part inspection is timed off the sub-type MRD — once under PP and again under MPP — so it splits into a PP instance
+    // and an MPP instance per part (Weld parts off the Weld MRD, Engine off Engine, others off Assembly). As in the
+    // client's time plan: MSIL inspection from MRD − 2 months, done by MRD − 20 days.
     timelineTemplate: [
-      { category: 'Weld', offsets: [{ milestoneId: 'PP', subType: 'Weld', minusDays: 10, endMinusDays: 0 }, { milestoneId: 'MPP', subType: 'Weld', minusDays: 8, endMinusDays: 0 }] },
-      { category: 'Engine', offsets: [{ milestoneId: 'PP', subType: 'Engine', minusDays: 10, endMinusDays: 0 }, { milestoneId: 'MPP', subType: 'Engine', minusDays: 8, endMinusDays: 0 }] },
-      { category: 'PlasticAssy', offsets: [{ milestoneId: 'PP', subType: 'Assembly', minusDays: 10, endMinusDays: 0 }, { milestoneId: 'MPP', subType: 'Assembly', minusDays: 8, endMinusDays: 0 }] },
-      { category: 'RubberAssy', offsets: [{ milestoneId: 'PP', subType: 'Assembly', minusDays: 10, endMinusDays: 0 }, { milestoneId: 'MPP', subType: 'Assembly', minusDays: 8, endMinusDays: 0 }] },
-      { category: 'OtherAssy', offsets: [{ milestoneId: 'PP', subType: 'Assembly', minusDays: 10, endMinusDays: 0 }, { milestoneId: 'MPP', subType: 'Assembly', minusDays: 8, endMinusDays: 0 }] }
+      { category: 'Weld', offsets: [{ milestoneId: 'PP', subType: 'Weld', minusDays: 60, endMinusDays: 20 }, { milestoneId: 'MPP', subType: 'Weld', minusDays: 60, endMinusDays: 20 }] },
+      { category: 'Engine', offsets: [{ milestoneId: 'PP', subType: 'Engine', minusDays: 60, endMinusDays: 20 }, { milestoneId: 'MPP', subType: 'Engine', minusDays: 60, endMinusDays: 20 }] },
+      { category: 'PlasticAssy', offsets: [{ milestoneId: 'PP', subType: 'Assembly', minusDays: 60, endMinusDays: 20 }, { milestoneId: 'MPP', subType: 'Assembly', minusDays: 60, endMinusDays: 20 }] },
+      { category: 'RubberAssy', offsets: [{ milestoneId: 'PP', subType: 'Assembly', minusDays: 60, endMinusDays: 20 }, { milestoneId: 'MPP', subType: 'Assembly', minusDays: 60, endMinusDays: 20 }] },
+      { category: 'OtherAssy', offsets: [{ milestoneId: 'PP', subType: 'Assembly', minusDays: 60, endMinusDays: 20 }, { milestoneId: 'MPP', subType: 'Assembly', minusDays: 60, endMinusDays: 20 }] }
     ]
   }
 }

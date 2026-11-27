@@ -1,6 +1,60 @@
 import { useMemo, useState } from 'react'
 import { useQAStore } from '../../store/qaStore'
 import { Button } from '../../components'
+import type { FieldSource, FieldType } from '../../domain'
+
+const SYSTEMS: { id: FieldSource; label: string }[] = [
+  { id: 'enovia', label: 'ENOVIA' }, { id: 'sap', label: 'SAP' }, { id: 'edoc', label: 'E-Doc' }, { id: 'regapp', label: 'Regulatory App' }
+]
+const TYPES: { id: FieldType; label: string }[] = [
+  { id: 'text', label: 'Text' }, { id: 'number', label: 'Number' }, { id: 'date', label: 'Date' }, { id: 'yesNo', label: 'Yes / No' }, { id: 'dropdown', label: 'Dropdown' }
+]
+
+/** The fields each source system can supply; the Activity Builder offers them when a field's source is that system. */
+function SystemFields() {
+  const { attributeCatalogue, saveAttribute, deleteAttribute, activities } = useQAStore()
+  const [sys, setSys] = useState<FieldSource>('enovia')
+  const [label, setLabel] = useState('')
+  const [type, setType] = useState<FieldType>('text')
+  const [opts, setOpts] = useState('')
+  const used = (key: string) => activities.some((a) => a.fields.some((f) => f.source === sys && (f as { fetchedAttributeKey?: string }).fetchedAttributeKey === key))
+  const list = attributeCatalogue.filter((a) => a.system === sys)
+  const add = () => {
+    const l = label.trim()
+    if (!l) return
+    const key = `${sys}_${l.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '')}`
+    if (attributeCatalogue.some((a) => a.system === sys && a.key === key)) return
+    saveAttribute({ system: sys, key, label: l, type, ...(type === 'dropdown' ? { options: opts.split(',').map((x) => x.trim()).filter(Boolean) } : {}) })
+    setLabel(''); setOpts('')
+  }
+  return (
+    <section className="rounded-lg border border-[var(--color-border)] bg-white p-4" aria-label="System fields">
+      <h2 className="mb-2 text-base font-semibold text-[var(--color-text)]">System fields</h2>
+      <div className="mb-3 flex flex-wrap gap-1.5">
+        {SYSTEMS.map((s) => (
+          <button key={s.id} type="button" onClick={() => setSys(s.id)} aria-pressed={sys === s.id} className={`rounded-full border px-3 py-1 text-xs font-medium ${sys === s.id ? 'border-[var(--color-accent)] bg-[var(--color-accent)] text-white' : 'border-[var(--color-border)] bg-white'}`}>{s.label} ({attributeCatalogue.filter((a) => a.system === s.id).length})</button>
+        ))}
+      </div>
+      <ul className="mb-3 divide-y divide-[var(--color-border)] text-sm">
+        {list.map((a) => (
+          <li key={a.key} className="flex items-center gap-2 py-1.5">
+            <span className="flex-1">{a.label}</span>
+            <span className="text-xs text-[var(--color-muted)]">{TYPES.find((t) => t.id === a.type)?.label ?? a.type}{a.options?.length ? ` · ${a.options.join(' / ')}` : ''}</span>
+            <button type="button" disabled={used(a.key)} title={used(a.key) ? 'A field fetches it' : 'Remove'} onClick={() => deleteAttribute(a.system, a.key)} className="text-xs text-[var(--color-destructive)] disabled:opacity-40" aria-label={`Remove ${a.label}`}>×</button>
+          </li>
+        ))}
+      </ul>
+      <div className="flex flex-wrap items-center gap-2">
+        <input value={label} onChange={(e) => setLabel(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && add()} placeholder="Field name, e.g. Drawing Number" className={`${field} w-64`} aria-label="New system field name" />
+        <select value={type} onChange={(e) => setType(e.target.value as FieldType)} className={field} aria-label="New system field type">
+          {TYPES.map((t) => <option key={t.id} value={t.id}>{t.label}</option>)}
+        </select>
+        {type === 'dropdown' && <input value={opts} onChange={(e) => setOpts(e.target.value)} placeholder="Choices, comma-separated" className={`${field} w-56`} aria-label="New system field choices" />}
+        <Button variant="secondary" size="sm" disabled={!label.trim()} onClick={add}>+ Add field</Button>
+      </div>
+    </section>
+  )
+}
 
 const field = 'rounded border border-[var(--color-border)] bg-white px-2 py-1 text-sm'
 
@@ -99,6 +153,7 @@ export function MasterListsPage() {
           </div>
         </section>
       ))}
+      <SystemFields />
     </div>
   )
 }

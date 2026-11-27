@@ -13,14 +13,17 @@ interface DeviationPopupProps {
   message?: string
   /** Deviation setting: look up the approval status in E-Doc. Off = only the E-Doc number is entered and saved. */
   fetchStatus?: boolean
-  /** Deviation setting "Deviation raised" field: ask Yes / No first; the E-Doc number is needed only for Yes. */
-  askRaised?: boolean
+  /**
+   * Deviation setting "Deviation raised": ask it first (the stored Yes / No / Not applicable answers). The E-Doc number
+   * is needed for Yes; No leaves the deviation pending; Not applicable needs nothing.
+   */
+  raisedAnswers?: { yes: string; no: string; notApplicable: string }
   initialRaised?: string
   /** Deviation setting "status picked by hand": the status options to choose from. */
   statusOptions?: string[]
   initialStatus?: string
   onClose: () => void
-  onEdocSave: (edocNo: string, deviationStatus?: string, raised?: 'Y' | 'N') => void
+  onEdocSave: (edocNo: string, deviationStatus?: string, raised?: string) => void
 }
 
 export function DeviationPopup({
@@ -30,7 +33,7 @@ export function DeviationPopup({
   title,
   message,
   fetchStatus = true,
-  askRaised = false,
+  raisedAnswers,
   initialRaised = '',
   statusOptions,
   initialStatus = '',
@@ -38,10 +41,13 @@ export function DeviationPopup({
   onEdocSave,
 }: DeviationPopupProps) {
   const [edocNumber, setEdocNumber] = useState(initialEdocNumber)
-  const [raised, setRaised] = useState<'' | 'Y' | 'N'>(initialRaised === 'Y' || initialRaised === 'N' ? initialRaised : '')
+  const askRaised = !!raisedAnswers
+  const choices = raisedAnswers ? [raisedAnswers.yes, raisedAnswers.no, raisedAnswers.notApplicable] : []
+  const [raised, setRaised] = useState<string>(choices.includes(initialRaised) ? initialRaised : '')
   const [manual, setManual] = useState(initialStatus)
   const manualOn = !!statusOptions?.length
-  const needEdoc = !askRaised || raised === 'Y'
+  const isYes = !askRaised || raised === raisedAnswers!.yes
+  const needEdoc = isYes
   const [loading, setLoading] = useState(false)
   const [result, setResult] = useState<{
     deviationStatus?: string
@@ -72,7 +78,7 @@ export function DeviationPopup({
   function handleSave() {
     const r = askRaised ? (raised || undefined) : undefined
     if (askRaised && !raised) { setError('Answer "Deviation raised" first.'); return }
-    if (askRaised && raised === 'N') { onEdocSave('', undefined, 'N'); return }
+    if (askRaised && !isYes) { onEdocSave('', undefined, raised); return }
     if (!edocNumber.trim()) { setError('Please enter an E-Doc number.'); return }
     if (manualOn) {
       if (!manual && !result?.deviationStatus) { setError('Choose the deviation approval status.'); return }
@@ -100,8 +106,8 @@ export function DeviationPopup({
       footer={
         <>
           <Button variant="secondary" size="sm" onClick={onClose}>Close</Button>
-          {(result || !fetchStatus || manualOn || (askRaised && raised === 'N')) && (
-            <Button variant="primary" size="sm" onClick={handleSave}>{askRaised && raised === 'N' ? 'Save' : fetchStatus || manualOn ? 'Save deviation' : 'Save E-Doc number'}</Button>
+          {(result || !fetchStatus || manualOn || (askRaised && !!raised && !isYes)) && (
+            <Button variant="primary" size="sm" onClick={handleSave}>{askRaised && !isYes ? 'Save' : fetchStatus || manualOn ? 'Save deviation' : 'Save E-Doc number'}</Button>
           )}
         </>
       }
@@ -119,14 +125,14 @@ export function DeviationPopup({
           <div>
             <span className="text-xs font-medium text-[var(--color-muted)] block mb-1">Deviation raised</span>
             <div className="inline-flex rounded-md border border-[var(--color-border)] p-0.5" role="group" aria-label="Deviation raised">
-              {(['Y', 'N'] as const).map((o) => (
-                <button key={o} type="button" onClick={() => { setRaised(o); setError(null) }}
+              {choices.map((o) => (
+                <button key={o} type="button" aria-pressed={raised === o} onClick={() => { setRaised(o); setError(null) }}
                   className={`px-3 py-1 text-xs font-semibold rounded ${raised === o ? 'bg-[var(--color-accent)] text-white' : 'text-[var(--color-text)]'}`}>
-                  {o === 'Y' ? 'Yes' : 'No'}
+                  {o}
                 </button>
               ))}
             </div>
-            {raised === 'N' && <p className="mt-1 text-xs text-[var(--color-muted)]">No E-Doc number is needed.</p>}
+            {raised === raisedAnswers!.no && <p className="mt-1 text-xs text-amber-700">Deviation pending: the activity stays open until you enter the E-Doc number and choose {raisedAnswers!.yes}.</p>}
           </div>
         )}
 
