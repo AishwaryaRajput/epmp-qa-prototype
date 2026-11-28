@@ -2,6 +2,7 @@ import { Icon as FbIcon } from '../../components/Icon'
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import type { ActivityDefinition, FieldDefinition, ActivityEntry, TemplateRow, PartRecord, GroupReview } from '../../domain'
 import type { RuleExtra } from '../../engine'
+import { earlierRowOpen } from '../../engine/rules'
 import { makeEntryId } from '../../domain'
 import { showDate } from '../../components/showDate'
 import { useQAStore } from '../../store/qaStore'
@@ -1807,7 +1808,8 @@ function FormTab({
                       hideLabel: k === inside[0].k,
                       value: localValues[k.key],
                       onChange: (v) => onFieldChange(k.key, v),
-                      disabled: tableDisabled(k) || g < last,
+                      // An earlier round's check stays open while it is not done (FieldDefinition.earlierRowsOpenUntilDone).
+                      disabled: tableDisabled(k) || (g < last && !earlierRowOpen(k, rowsOf(k)[n], rowRule)),
                       currentPersona,
                       entryState,
                       allValues: localValues,
@@ -1851,7 +1853,7 @@ function FormTab({
     const shown = (v: unknown) => (v === undefined || v === null || v === '' ? '—' : /^\d{4}-\d{2}-\d{2}$/.test(String(v)) ? showDate(String(v)) : String(v))
     // An earlier row of a table that keeps only its latest row open (lockEarlierRows) is history in its card: read-only.
     const editor = (f: FieldDefinition, n: number, label: string, hideLabel: boolean) =>
-      getFieldRenderer('table').editor({ field: { ...f, label }, hideLabel, value: localValues[f.key], onChange: (v) => onFieldChange(f.key, v), disabled: tableDisabled(f) || (!!f.lockEarlierRows && n < rowsOf(f).length - 1), currentPersona, entryState, allValues: localValues, rowRule, onlyRow: n })
+      getFieldRenderer('table').editor({ field: { ...f, label }, hideLabel, value: localValues[f.key], onChange: (v) => onFieldChange(f.key, v), disabled: tableDisabled(f) || (!!f.lockEarlierRows && n < rowsOf(f).length - 1 && !earlierRowOpen(f, rowsOf(f)[n], rowRule)), currentPersona, entryState, allValues: localValues, rowRule, onlyRow: n })
     return (
       <div className="space-y-3">
         {Array.from({ length: last }, (_, i) => i + 1).map((g) => {

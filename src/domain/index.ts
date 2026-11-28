@@ -558,10 +558,18 @@ export interface FieldDefinition {
      * `copy`: cells written into another column of the carried copy — the first filled of `from` (e.g. the point's
      * original timeline: its own "Original timeline", else its target date; the timeline to meet: its target date).
      */
-    carry?: { table: string; roundColumn: string; when?: ConditionNode; keep: string[]; fromColumn?: string; copy?: { to: string; from: string[] }[] }
+    carry?: {
+      table: string; roundColumn: string; when?: ConditionNode; keep: string[]; fromColumn?: string; copy?: { to: string; from: string[] }[]
+      /** Items of a round that meet `when` later (e.g. a new timeline accepted after the next round opened) join that next round too. */
+      join?: boolean
+      /** Each started row's `column` is the latest `from` of the items carried into its round (e.g. the re-inspection target = latest timeline). */
+      hostTarget?: { column: string; from: string }
+    }
   }
   /** For a `table` field: only the latest row can be edited; earlier rows are kept read-only as history. */
   lockEarlierRows?: boolean
+  /** With lockEarlierRows: an earlier row stays editable until every cell it requires is filled (e.g. an earlier round's re-inspection date and evidence). */
+  earlierRowsOpenUntilDone?: boolean
   /**
    * For a `table` field: a column whose value is each row's status (e.g. "Overdue", "Closed on time"), shown as a
    * coloured chip and counted in each round's header and on My Work. `onTime` / `late` = the values the on-time %

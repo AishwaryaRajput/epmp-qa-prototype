@@ -101,6 +101,7 @@ function toField(s0: PpFieldSpec): FieldDefinition {
     edocFrom: s.edocFrom,
     nextRow: s.nextRow,
     rowStatus: s.rowStatus,
+    earlierRowsOpenUntilDone: s.earlierRowsOpenUntilDone,
     lockEarlierRows: s.lockEarlierRows || undefined,
     groupRowsBy: s.groupRowsBy,
     showUnderGroupsOf: s.showUnderGroupsOf,

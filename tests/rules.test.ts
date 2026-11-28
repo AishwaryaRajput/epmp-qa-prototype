@@ -264,8 +264,9 @@ t('OT rounds: an actual beyond MRD stays Non-OT, but its reasons still go round;
   assert.deepEqual(rowsToStart(pp9, v.values, extra).map((f) => f.key), ['reot'], 'the reasons go to the next check')
   assert.equal(v.values.ot_case_status, 'Open', 'not closed before MSIL closes the reasons')
   const c2 = { ...r1, round: 2, carried: 1, vendor_closure: 'done', vendor_judgment: 'Closed', pic_judgment: 'Accept' }
-  const v2 = run({ ...v.values, reot: [{ due_date: '2026-12-20' }], non_ot_rows: [r1, c2] }, '2026-12-31')
-  assert.equal(v2.values.actual_ot_date, '2026-12-05', 'the late actual stays')
+  assert.equal(run({ ...v.values, reot: [{ due_date: '2026-12-20' }], non_ot_rows: [r1, c2] }, '2026-12-31').values.ot_case_status, 'Open', 'the revised OT is not done yet (needed to close its round)')
+  const v2 = run({ ...v.values, reot: [{ due_date: '2026-12-20', actual_date: '2026-12-10' }], non_ot_rows: [r1, c2] }, '2026-12-31')
+  assert.equal(v2.values.actual_ot_date, '2026-12-10', 'the revised OT, still beyond MRD')
   assert.equal(v2.values.ot_status, 'Non-OT')
   assert.equal(v2.values.ot_case_status, 'Closed')
   assert.equal(run({ ...v2.values, non_ot_rows: [r1, { ...c2, pic_judgment: 'Reject' }] }, '2026-12-31').values.ot_case_status, 'Open', 'a reason not closed keeps it open')
@@ -352,7 +353,7 @@ t('plain text reason + remark is read safely (never one key per character)', () 
   assert.ok(fieldMissing({ ...fieldOf('ot_delay_reason'), type: 'reasonRemark', reasonRemark: { listId: 'delay-reasons', remark: 'always' } }, 'Supplier late')!.includes('reason'))
 })
 t('STORE_VERSION migration: new pp-9 definition, strings → reason+remark, old status words, lists replaced', () => {
-  assert.equal(STORE_VERSION, 93)
+  assert.equal(STORE_VERSION, 94)
   const oldPp9 = { ...pp9, delayPopup: undefined, fields: pp9.fields.map((f) => (f.key === 'tool_cutting_status' ? { ...f, options: ['Not Started', 'Started', 'Completed'] } : f)) }
   const persisted = {
     activities: [oldPp9],
@@ -544,7 +545,9 @@ t('Process audit: observations per round — plan + target (PIC ✓), re-audit c
   const rej = pic(s5.ng_observations[1], 'Reject')
   assert.equal(rej._stage, -1)
   assert.equal(c({ ...s5, ng_observations: [s5.ng_observations[0], rej] }).audit_result, 'NG')
-  const v6 = c({ ...s5, ng_observations: [s5.ng_observations[0], pic(s5.ng_observations[1], 'Accept')] })
+  const v6a = c({ ...s5, ng_observations: [s5.ng_observations[0], pic(s5.ng_observations[1], 'Accept')] })
+  assert.equal(v6a.audit_result, 'NG', 'closed, but the re-audit is not done yet (needed to close the round)')
+  const v6 = c({ ...v6a, re_audit: v6a.re_audit.map((r: any) => ({ ...r, actual_date: '2026-11-26' })) })
   assert.equal(v6.audit_result, 'OK')
   assert.equal(v6.audit_case_status, 'Closed')
   assert.equal(sendBackDue(a, v6, extra), false)
@@ -1143,9 +1146,9 @@ t('Part inspection: point by point — plan + target (PIC ✓), then the vendor\
   assert.deepEqual(r2.map((r: any) => [r.point_no, r.cat, r.carried]), [[1, 'Dimension', 1], [2, 'Material', 1]])
   // Live closure: each carried point brings its timeline; its status is worked out against it (today 20 Nov).
   assert.deepEqual(r2.map((r: any) => [r.pt_first_due, r.pt_due, r.pt_status]), [['2026-11-25', '2026-11-25', 'Due this week'], ['2026-11-25', '2026-11-25', 'Due this week']])
-  // The round's re-inspection opens only once MSIL has decided every point of the round.
+  // The re-inspection's actual date and evidence are owed once its target date has come (needed to close the round).
   const reCol = (k: string) => re.columns!.find((c) => c.key === k)!
-  assert.equal(rowRuleFor(pi, v4, extra)(reCol('vendor_date').lockRule!, v4.reinspection[0]), true, 're-inspection waits for the points')
+  assert.equal(rowRuleFor(pi, v4, { ...extra, today: '2026-11-20' })(reCol('vendor_date').requiredRule!, v4.reinspection[0]), false, 'target 25 Nov not come yet (today 20 Nov)')
   assert.equal(v4.inspection_status, 'NG')
   assert.equal(sendBackDue(pi, v4, extra), true, 'closure owed')
   const rule4 = rowRuleFor(pi, v4, extra)
@@ -1166,10 +1169,9 @@ t('Part inspection: point by point — plan + target (PIC ✓), then the vendor\
   const p2 = pic(s3.ng_rows[3], 'Accept')
   assert.equal(p2.pic_judgment, 'Reject', 'still not closed')
   const v6a = calc({ ...s3, ng_rows: [...v3.ng_rows, c1, p2] })
-  assert.equal(rowRuleFor(pi, v6a, extra)(reCol('vendor_date').lockRule!, v6a.reinspection[0]), false, 'every point decided: the re-inspection opens')
-  assert.deepEqual(rowsToStart(pi, v6a, extra).length, 0, 'the next round waits for the re-inspection date')
-  const v6 = calc({ ...v6a, reinspection: [{ ...v6a.reinspection[0], vendor_date: '2026-11-27', evidence: 'r.pdf' }] })
-  assert.deepEqual(rowsToStart(pi, v6, extra).map((f) => f.key), ['reinspection'])
+  // The new timeline accepted: the next round opens at once (client, Nov 28) — no wait for the re-inspection date.
+  assert.deepEqual(rowsToStart(pi, v6a, extra).map((f) => f.key), ['reinspection'])
+  const v6 = v6a
   const v7 = calc(carryRows(pi, re, { ...v6, reinspection: [...v6.reinspection, newRowFor(re, 'System', v6)] }, extra))
   // Carried again: the original timeline stays, the revised one is the new plan.
   const again = v7.ng_rows.find((r: any) => r.round === 3)
@@ -1177,7 +1179,9 @@ t('Part inspection: point by point — plan + target (PIC ✓), then the vendor\
   assert.deepEqual(v7.ng_rows.filter((r: any) => r.round === 3).map((r: any) => r.point_no), [2])
   // Point 2 closed by the vendor, accepted by MSIL → OK, case closed.
   const s4 = submit({ ...v7, ng_rows: [...v7.ng_rows.slice(0, 4), { ...v7.ng_rows[4], vendor_closure: 'Cert', vendor_judgment: 'Closed' }] })
-  const v8 = calc({ ...s4, ng_rows: [...s4.ng_rows.slice(0, 4), pic(s4.ng_rows[4], 'Accept')] })
+  const v8a = calc({ ...s4, ng_rows: [...s4.ng_rows.slice(0, 4), pic(s4.ng_rows[4], 'Accept')] })
+  assert.equal(v8a.inspection_status, 'NG', 'every point closed, but the re-inspections are not done yet (needed to close the round)')
+  const v8 = calc({ ...v8a, reinspection: v8a.reinspection.map((r: any) => ({ ...r, vendor_date: '2026-11-27', evidence: 'r.pdf' })) })
   assert.equal(v8.inspection_status, 'OK')
   assert.equal(v8.case_status, 'Closed')
   assert.equal(rowsToStart(pi, v8, extra).length, 0)
@@ -1788,4 +1792,44 @@ t('Live closure: the vendor sends one finished point on its own; its status foll
   const m = pointTimelines(e)
   assert.deepEqual([m.values.ng_rows[1].pt_first_due, m.values.ng_rows[1].pt_due], ['2026-12-01', '2026-12-01'])
   assert.deepEqual(pointTimelines(m), m)
+})
+
+t('Rounds by timeline (client, Nov 28): a new timeline accepted opens the next round at once; a point given one later joins it; the round\'s target = the latest; earlier re-inspections stay open until their date is in', async () => {
+  const { rowsToStart, evaluateCalculatedFields, newRowFor, carryRows, joinRows, rowRuleFor, decideRow } = await import('../src/engine')
+  const pi = PP_ACTIVITIES.find((a) => a.id === 'pp-11')!
+  const ng = pi.fields.find((f) => f.key === 'ng_rows')!
+  const re = pi.fields.find((f) => f.key === 'reinspection')!
+  const extra = { ...ruleExtra2(pi, {}), mrd: '2026-12-31', today: '2026-11-28' }
+  const calc = (v: Record<string, any>) => evaluateCalculatedFields(pi, v, undefined, '2026-12-31', '2026-11-28', extra)
+  const orig = (no: number) => ({ round: 1, point_no: no, raised_by: 'PIC', cat: 'Dimension', obs: `P${no}`, date: '2026-11-25', plan: 'x', pic_decision: 'Accept', _stage: 1, _outcome: 'Accepted' })
+  const car = (no: number, more = {}) => ({ round: 2, point_no: no, raised_by: 'PIC', cat: 'Dimension', obs: `P${no}`, carried: 1, _carry: 'reinspection:1', _kept: ['point_no', 'raised_by', 'cat', 'obs'], pt_first_due: '2026-11-25', pt_due: '2026-11-25', ...more })
+  const base = { inspection_applicability: 'Y', first_inspection: [{ vendor_status: 'NG', msil_status: 'NG' }], reinspection: [{ target_date: '2026-11-25' }] }
+  // Round 2: point 1 not closed, new timeline 7 Dec accepted; point 2 still with the vendor.
+  const notClosed = (no: number, date: string) => car(no, { vendor_closure: 'not yet', vendor_judgment: 'Not closed', plan: 'redo', date, pic_decision: 'Accept', _stage: 1, _outcome: 'Accepted' })
+  const v1 = calc({ ...base, ng_rows: [orig(1), orig(2), notClosed(1, '2026-12-07'), car(2)] })
+  assert.deepEqual(rowsToStart(pi, v1, extra).map((f) => f.key), ['reinspection'], 'round 3 opens at once')
+  const v2 = calc(joinRows(pi, carryRows(pi, re, { ...v1, reinspection: [...v1.reinspection, newRowFor(re, 'System', v1)] }, extra), extra))
+  assert.deepEqual(v2.ng_rows.filter((r: any) => r.round === 3).map((r: any) => [r.point_no, r.pt_first_due, r.pt_due]), [[1, '2026-11-25', '2026-12-07']])
+  assert.equal(v2.reinspection[1].target_date, '2026-12-07')
+  assert.equal(v2.inspection_status, 'NG')
+  // Re-inspection 1 (round 2) is still open for its date; once the date is in it closes as history.
+  const { earlierRowOpen } = await import('../src/engine')
+  const rr = rowRuleFor(pi, v2, extra)
+  assert.equal(earlierRowOpen(re, v2.reinspection[0], rr), true)
+  assert.equal(earlierRowOpen(re, { ...v2.reinspection[0], vendor_date: '2026-11-25' }, rr), true, 'the evidence still owed')
+  assert.equal(earlierRowOpen(re, { ...v2.reinspection[0], vendor_date: '2026-11-25', evidence: 'e.pdf' }, rr), false)
+  // Point 2 later: not closed, new timeline 15 Dec accepted → it joins round 3; the target moves to 15 Dec.
+  const v3 = calc({ ...v2, ng_rows: v2.ng_rows.map((r: any) => (r.round === 2 && r.point_no === 2 ? notClosed(2, '2026-12-15') : r)) })
+  assert.deepEqual(rowsToStart(pi, v3, extra).length, 0, 'no round 4: round 3 is already open')
+  const v4 = calc(joinRows(pi, v3, extra))
+  assert.deepEqual(v4.ng_rows.filter((r: any) => r.round === 3).map((r: any) => [r.point_no, r.pt_due]), [[1, '2026-12-07'], [2, '2026-12-15']])
+  assert.equal(v4.reinspection[1].target_date, '2026-12-15')
+  assert.deepEqual(calc(joinRows(pi, v4, extra)).ng_rows.length, v4.ng_rows.length, 'joining twice adds nothing')
+  // Round 3: point 1 closed; point 2 not closed again (new timeline 20 Dec accepted) → round 4 with point 2 only.
+  const closed = (r: any) => decideRow(ng, { ...r, vendor_closure: 'done', vendor_judgment: 'Closed', closed_on: '2026-12-06', _stage: 0 }, 'PIC', { pic_decision: 'Accept' }).row
+  const v5 = calc({ ...v4, ng_rows: v4.ng_rows.map((r: any) => (r.round === 3 ? (r.point_no === 1 ? closed(r) : { ...r, ...notClosed(2, '2026-12-20'), round: 3, carried: 2, _carry: 'reinspection:2', pt_due: '2026-12-15' }) : r)) })
+  assert.deepEqual(rowsToStart(pi, v5, extra).map((f) => f.key), ['reinspection'], 'round 4 opens')
+  const v6 = calc(joinRows(pi, carryRows(pi, re, { ...v5, reinspection: [...v5.reinspection, newRowFor(re, 'System', v5)] }, extra), extra))
+  assert.deepEqual(v6.ng_rows.filter((r: any) => r.round === 4).map((r: any) => [r.point_no, r.pt_first_due, r.pt_due]), [[2, '2026-11-25', '2026-12-20']])
+  assert.equal(v6.reinspection[2].target_date, '2026-12-20')
 })

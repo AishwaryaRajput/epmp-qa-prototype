@@ -8,7 +8,7 @@
  */
 import type { ActivityDefinition, ConditionNode, FieldDefinition, TestScenario, CalcSpec, ConditionalRule, DerivedRows, FieldOverride, FieldRule, NotifyOnChange, ReasonRemarkConfig, ActivityParameter, GroupReview, DeviationTrigger, PivotSummaryConfig, RowReview, ValidationRule, FieldSource, FieldType, TableColumn, TimelineTemplateEntry } from '../domain'
 import type { PersonaId } from '../store/personaStore'
-import { MPP1_CONFIG, PP9_CONFIG, CARRIED_ROW, NEEDS_PLAN_ROW, HOST_NOT_WAITING, HOST_WAITS, HOST_WAITS_MSG, POINT_ROW_STATUS, closureCalcs, closureCols, liveCopy, pointCols, pointStage, unsettledRow } from './ppRuleConfig'
+import { MPP1_CONFIG, PP9_CONFIG, CARRIED_ROW, NEEDS_PLAN_ROW, READY_ROW, POINT_ROW_STATUS, closureCalcs, closureCols, liveCopy, pointCols, pointStage, unsettledRow } from './ppRuleConfig'
 import { EPMP_ACTIVITIES } from './epmpFields'
 import { AND, MRD, OR, TODAY, anyRow, blank, eq, filled, gt, le, lt, F, K, ne, val } from '../domain/ruleDsl'
 
@@ -56,6 +56,7 @@ export interface PpFieldSpec {
   /** Table: start a new row when … (FieldDefinition.nextRow). */
   nextRow?: FieldDefinition['nextRow']
   rowStatus?: FieldDefinition['rowStatus']
+  earlierRowsOpenUntilDone?: FieldDefinition['earlierRowsOpenUntilDone']
   /** Table: only the latest row can be edited. */
   lockEarlierRows?: boolean
   /** Table: rows under a heading per value of this column (FieldDefinition.groupRowsBy). */
@@ -331,9 +332,9 @@ const DELAY_COLS = delayCols(ROW_BEYOND_MRD)
  * Re-inspection: its target date is the round's latest correction timeline, so a target beyond MRD was already explained
  * on the NG points (their own reason for beyond MRD); the round asks only when no point explains it (inspected late).
  */
-// Not asked while the re-inspection waits for MSIL's decisions on the round's points (it can't be done yet).
-const REINSP_READY = HOST_NOT_WAITING('vendor_date', 'round_open')
-const REINSP_DELAY_COLS = delayCols(AND(REINSP_READY, ROW_BEYOND_MRD, OR(blank(F('target_date')), le(F('target_date'), MRD))), AND(REINSP_READY, ROW_DELAY))
+const REINSP_DELAY_COLS = delayCols(AND(ROW_BEYOND_MRD, OR(blank(F('target_date')), le(F('target_date'), MRD))))
+/** The re-inspection's target date has come: its actual date and evidence are owed. */
+const REINSP_DUE_NOW = AND(filled(F('target_date')), le(F('target_date'), TODAY))
 /** A correction timeline after the MRD: the vendor says why (MRD is the deciding date). */
 const TIMELINE_BEYOND_MRD = AND(filled(MRD), gt(F('date'), MRD))
 const OK_NG = ['OK', 'NG']
@@ -352,7 +353,8 @@ const MATCH: CalcSpec = {
  */
 const FINAL_STATUS: CalcSpec = {
   rules: [
-    { when: AND(gt(F('reinspection_rows'), K(0)), gt(F('round_points'), K(0)), eq(F('round_unclosed'), K(0))), value: val('OK') },
+    // OK: every point closed (none still being decided in any round) and every re-inspection done (its date and evidence).
+    { when: AND(gt(F('reinspection_rows'), K(0)), gt(F('round_points'), K(0)), eq(F('round_unclosed'), K(0)), eq(F('pending_any'), K(0)), eq(F('host_missing'), K(0))), value: val('OK') },
     { when: gt(F('reinspection_rows'), K(0)), value: val('NG') },
     { when: filled(F('first_inspection.msil_status')), value: { kind: 'operand', operand: F('first_inspection.msil_status') } }
   ],
@@ -371,12 +373,15 @@ const NEEDS_PLAN = NEEDS_PLAN_ROW
 const UNSETTLED = unsettledRow('plan', 'date')
 /** Every point of the current round settled and at least one still open → the next re-inspection (round n + 1). */
 // The next round waits for the re-inspection of this one (its vendor date), done once every point of the round is decided.
-const REINSPECTION_DUE = AND(CASE_OPEN, gt(F('round_points'), K(0)), eq(F('round_open'), K(0)), gt(F('round_unclosed'), K(0)), OR(eq(F('reinspection_rows'), K(0)), filled(F('reinspection.vendor_date'))))
+// The next round opens as soon as a point of the current round has its new timeline accepted (client, Nov 28).
+const REINSPECTION_DUE = AND(CASE_OPEN, gt(F('round_ready'), K(0)))
 /** Back to the vendor: a plan to give (a PIC point, or a point MSIL did not close), a closure to give, or a round with no points. */
 const VENDOR_NEEDED = OR(
   AND(IS_NG, gt(F('pic_points_waiting'), K(0))),
   AND(IS_NG, gt(F('closure_waiting'), K(0))),
-  AND(IS_NG, CASE_OPEN, eq(F('round_points'), K(0)))
+  AND(IS_NG, CASE_OPEN, eq(F('round_points'), K(0))),
+  // Every point decided, a re-inspection still without its date / evidence (needed to close that round).
+  AND(IS_NG, CASE_OPEN, eq(F('pending_any'), K(0)), gt(F('host_missing'), K(0)))
 )
 /**
  * One NG point per row, in the round it is worked in. Round 1: raised, plan + target (accepted by MSIL). Every later
@@ -437,8 +442,15 @@ const PP11: PpFieldSpec[] = [
   { k: 'round_open', l: 'Points of the current round not settled', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('ng_rows', AND(CURRENT_ROUND, UNSETTLED)) },
   { k: 'round_unclosed', l: 'Points of the current round not closed by MSIL', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('ng_rows', AND(CURRENT_ROUND, ne(F('pic_judgment'), K('Accept')))) },
   { k: 'prev_round_open', l: 'Points of the round just re-inspected not settled', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('ng_rows', AND(eq(F('round'), F('reinspection_rows')), UNSETTLED)) },
-  { k: 'pic_points_waiting', l: "Plans the vendor still owes", t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('ng_rows', AND(CURRENT_ROUND, NEEDS_PLAN, OR(blank(F('plan')), blank(F('date'))))) },
-  { k: 'closure_waiting', l: "Closure comments the vendor still owes", t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('ng_rows', AND(CURRENT_ROUND, CARRIED, blank(F('vendor_judgment')))) },
+  // Any round: a point of an earlier round can still be worked on after the next round opened.
+  { k: 'pic_points_waiting', l: "Plans the vendor still owes", t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('ng_rows', AND(NEEDS_PLAN, OR(blank(F('plan')), blank(F('date'))))) },
+  { k: 'closure_waiting', l: "Closure comments the vendor still owes", t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('ng_rows', AND(CARRIED, blank(F('vendor_judgment')))) },
+  // A new timeline accepted opens the next round (client, Nov 28): ready points of the current / just-checked round,
+  // points still being decided anywhere, and re-inspections without their actual date (needed to close the round).
+  { k: 'round_ready', l: 'Points of the current round ready for the next', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('ng_rows', AND(CURRENT_ROUND, READY_ROW('plan', 'date'))) },
+  { k: 'prev_round_ready', l: 'Points of the round just re-inspected ready for the next', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('ng_rows', AND(eq(F('round'), F('reinspection_rows')), READY_ROW('plan', 'date'))) },
+  { k: 'pending_any', l: 'Points still being decided (any round)', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('ng_rows', AND(ne(F('pic_judgment'), K('Accept')), OR(ne(F('pic_decision'), K('Accept')), blank(F('plan')), blank(F('date'))))) },
+  { k: 'host_missing', l: 'Re-inspections without their actual date', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('reinspection', OR(blank(F('vendor_date')), blank(F('evidence')))) },
   // The next re-inspection is due on the latest correction timeline of the current round.
   { k: 'next_target', l: 'Next re-inspection target date', t: 'date', by: 'System', src: 'calculated', hidden: true, calc: { rules: [], else: { kind: 'aggregate', fn: 'max', sources: [{ table: 'ng_rows', column: 'date' }], where: AND(CURRENT_ROUND, ne(F('pic_judgment'), K('Accept'))) } } },
   { k: 'reinspection_rows', l: 'Re-inspection rows', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('reinspection') },
@@ -469,14 +481,17 @@ const PP11: PpFieldSpec[] = [
     showUnderGroupsOf: 'ng_rows', groupOffset: 1,
     // Withdrawn again (still empty) when the PIC sends a point of the round back.
     // Starting re-inspection n carries round n's open points into round n + 1 for their closure.
-    nextRow: { when: REINSPECTION_DUE, keepWhile: eq(F('prev_round_open'), K(0)), carry: { table: 'ng_rows', roundColumn: 'round', when: ne(F('pic_judgment'), K('Accept')), keep: ['point_no', 'raised_by', 'cat', 'obs'], fromColumn: 'carried', copy: liveCopy('date') } },
+    // A new timeline accepted opens it; points given a new timeline later join it; its target = the latest of them.
+    nextRow: { when: REINSPECTION_DUE, keepWhile: gt(F('prev_round_ready'), K(0)), carry: { table: 'ng_rows', roundColumn: 'round', when: READY_ROW('plan', 'date'), keep: ['point_no', 'raised_by', 'cat', 'obs'], fromColumn: 'carried', copy: liveCopy('date'), join: true, hostTarget: { column: 'target_date', from: 'pt_due' } } },
+    // An earlier round's re-inspection stays open until its actual date (and what else it asks) is in — needed to close that round.
+    earlierRowsOpenUntilDone: true,
     cols: [
       { key: 'target_date', label: 'Re-inspection target date', type: 'date', enteredBy: 'System', autoFill: { from: 'field', key: 'next_target' } },
-      // One re-inspection at the end of the round: it opens once MSIL has decided every point of the round.
-      { key: 'vendor_date', label: 'Vendor', group: 'Actual re-inspection date', type: 'date', enteredBy: 'Vendor', required: true, lockRule: HOST_WAITS('round_open'), lockMessage: HOST_WAITS_MSG },
-      { key: 'msil_date', label: 'PIC (MSIL)', group: 'Actual re-inspection date', type: 'date', enteredBy: 'PIC', lockRule: HOST_WAITS('round_open'), lockMessage: HOST_WAITS_MSG },
+      // Done on its target date, when the points of the round are judged: owed once the target date has come.
+      { key: 'vendor_date', label: 'Vendor', group: 'Actual re-inspection date', type: 'date', enteredBy: 'Vendor', requiredRule: REINSP_DUE_NOW },
+      { key: 'msil_date', label: 'PIC (MSIL)', group: 'Actual re-inspection date', type: 'date', enteredBy: 'PIC' },
       // The re-inspection's result comes from the points below (each closed or not), not from one status.
-      { key: 'evidence', label: 'Evidence attachment', type: 'file', enteredBy: 'Vendor', required: true, lockRule: HOST_WAITS('round_open') },
+      { key: 'evidence', label: 'Evidence attachment', type: 'file', enteredBy: 'Vendor', requiredRule: REINSP_DUE_NOW },
       ...REINSP_DELAY_COLS
     ],
     frules: [{ when: AND(IS_NG, filled(F('reinspection'))), action: 'show' }]
@@ -535,12 +550,12 @@ const MPP5: PpFieldSpec[] = [
   },
   { k: 'audit_status', l: 'Audit status', t: 'dropdown', o: ['OK', 'NG'], by: 'PIC', vendor: true, dash: true, list: true },
   // Rounds: re-audit n opens round n + 1, which holds round n's observations carried for closure, plus new ones.
-  ...closureCalcs({ table: 'ng_observations', host: 're_audit', p: 'audit_', plan: 'action_plan', date: 'target_date', round: AUDIT_ROUND }),
+  ...closureCalcs({ table: 'ng_observations', host: 're_audit', p: 'audit_', plan: 'action_plan', date: 'target_date', round: AUDIT_ROUND, actual: 'actual_date' }),
   { k: 'audit_next_target', l: 'Next re-audit target date', t: 'date', by: 'System', src: 'calculated', hidden: true, calc: { rules: [], else: { kind: 'aggregate', fn: 'max', sources: [{ table: 'ng_observations', column: 'target_date' }], where: AND(AUDIT_ROUND, ne(F('pic_judgment'), K('Accept'))) } } },
   {
     // The result from the observations: once re-audited, OK when MSIL closed every observation of the latest round.
     k: 'audit_result', l: 'Audit result', t: 'dropdown', o: ['OK', 'NG'], by: 'System', src: 'calculated', vendor: true, dash: true, list: true, hidden: true,
-    calc: { rules: [{ when: AND(gt(F('audit_host_rows'), K(0)), gt(F('audit_round_points'), K(0)), eq(F('audit_round_unclosed'), K(0))), value: val('OK') }, { when: gt(F('audit_host_rows'), K(0)), value: val('NG') }, { when: filled(F('audit_status')), value: { kind: 'operand', operand: F('audit_status') } }], else: val('') }
+    calc: { rules: [{ when: AND(gt(F('audit_host_rows'), K(0)), gt(F('audit_round_points'), K(0)), eq(F('audit_round_unclosed'), K(0)), eq(F('audit_pending_any'), K(0)), eq(F('audit_host_missing'), K(0))), value: val('OK') }, { when: gt(F('audit_host_rows'), K(0)), value: val('NG') }, { when: filled(F('audit_status')), value: { kind: 'operand', operand: F('audit_status') } }], else: val('') }
   },
   { k: 'audit_case_status', l: 'Audit case status', t: 'dropdown', o: ['Open', 'Closed'], by: 'System', src: 'calculated', dash: true, list: true, hidden: true, calc: { rules: [{ when: eq(F('audit_result'), K('OK')), value: val('Closed') }, { when: eq(F('audit_result'), K('NG')), value: val('Open') }], else: val('') } },
   {
@@ -575,13 +590,15 @@ const MPP5: PpFieldSpec[] = [
     showUnderGroupsOf: 'ng_observations', groupOffset: 1,
     groupTitles: { first: 'Re-audit', next: 'Re-audit' },
     nextRow: {
-      when: AND(eq(F('audit_case_status'), K('Open')), gt(F('audit_round_points'), K(0)), eq(F('audit_round_open'), K(0)), gt(F('audit_round_unclosed'), K(0)), OR(eq(F('audit_host_rows'), K(0)), filled(F('re_audit.actual_date')))),
-      keepWhile: eq(F('audit_prev_round_open'), K(0)),
-      carry: { table: 'ng_observations', roundColumn: 'round', when: ne(F('pic_judgment'), K('Accept')), keep: ['point_no', 'raised_by', 'observation'], fromColumn: 'carried', copy: liveCopy('target_date') }
+      // A new target date accepted opens it; observations given one later join it (client, Nov 28).
+      when: AND(eq(F('audit_case_status'), K('Open')), gt(F('audit_round_ready'), K(0))),
+      keepWhile: gt(F('audit_prev_round_ready'), K(0)),
+      carry: { table: 'ng_observations', roundColumn: 'round', when: READY_ROW('action_plan', 'target_date'), keep: ['point_no', 'raised_by', 'observation'], fromColumn: 'carried', copy: liveCopy('target_date'), join: true, hostTarget: { column: 'target_date', from: 'pt_due' } }
     },
+    earlierRowsOpenUntilDone: true,
     cols: [
       { key: 'target_date', label: 'Re-audit target date', type: 'date', enteredBy: 'System', autoFill: { from: 'field', key: 'audit_next_target' } },
-      { key: 'actual_date', label: 'Re-audit actual date', type: 'date', enteredBy: 'PIC', lockRule: HOST_WAITS('audit_round_open'), lockMessage: HOST_WAITS_MSG }
+      { key: 'actual_date', label: 'Re-audit actual date', type: 'date', enteredBy: 'PIC' }
     ],
     frules: [{ when: filled(F('re_audit')), action: 'show' }]
   }

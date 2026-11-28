@@ -16,8 +16,9 @@ import { withDashboardExtras } from '../mock/dashboardExtras'
 // v49: OT status (pp-9) corrections — new pp-9 definition (taken from the seed via RULE_CONFIG_IDS), plain-text reason +
 // remark values turned into { reason, remark } (any activity), old pp-9 status words cleared, the Delay / Non-OT reason
 // lists replaced unless an Admin had edited them.
-export const STORE_VERSION = 93
+export const STORE_VERSION = 94
 // v91: Homologation — every camera column always on the card; the deviation answers also on the PIC's form (setup only).
+// v94: rounds by timeline (client, Nov 28) — a new timeline accepted opens the next round at once, later ones join it, its target = the latest; each check's actual date closes its round (setup only).
 // v93: live point closure — each point sent on its own, its status against its own timeline; carried points get their timelines (pointTimelines).
 // v92: OT/OTOP dates open in order (every earlier planned + actual date first, with a message); inspection asks beyond MRD on the round only when no NG point explains it; homologation: Camera available Yes ends it, No opens the camera table (setup only).
 // v90: Homologation — the vendor gets the form after the PIC's two answers; reason for delay as a choice + details;

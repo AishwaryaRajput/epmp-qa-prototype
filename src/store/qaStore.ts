@@ -39,7 +39,7 @@ import { ATTRIBUTE_CATALOGUE } from '../mock/attributeCatalogue'
 import { syncArchetype } from '../domain/governance'
 import { putBlob, deleteBlob, clearBlobs } from './docBlobs'
 import { newRowFor, startReview, reopenRows, rowStage } from '../engine/rowReview'
-import { detectNotifyChanges, toChange, groupSubmit, groupDecide, canDecideGroup, groupFieldKeys, groupsToRepeat, groupRepeat, rowsToStart, rowsToWithdraw, carryRows, uncarryRows, rowRuleFor, sendBackDue, approveAllowed, ruleExtra, deviationRequired, overrideEvents, overrideNotices, fieldMissing, openLoopMessage } from '../engine/rules'
+import { detectNotifyChanges, toChange, groupSubmit, groupDecide, canDecideGroup, groupFieldKeys, groupsToRepeat, groupRepeat, rowsToStart, rowsToWithdraw, carryRows, joinRows, uncarryRows, rowRuleFor, sendBackDue, approveAllowed, ruleExtra, deviationRequired, overrideEvents, overrideNotices, fieldMissing, openLoopMessage } from '../engine/rules'
 import { evaluateRules } from '../engine/saveRules'
 import { validateSave, issuesForTouched } from '../engine/saveRules'
 import type { SaveIssue } from '../engine/saveRules'
@@ -1394,6 +1394,15 @@ export const useQAStore = create<QAStoreState>()(
             // Started during the filler's own work (draft / sent back): their Submit returns the form to them (see below).
             const pending = !!back && !sendBack ? { pendingSendBack: back!.nextRow!.sendBack } : {}
             updatedEntry = { ...updatedEntry, ...pending, values: vals, history: [...updatedEntry.history, ...logs], ...(sendBack ? { validationState: 'Sent back' as const, currentStepIndex: 0 } : {}) }
+          }
+
+          // Items that became ready after their next round opened join it; each round's target follows its items (nextRow.carry.join / hostTarget).
+          {
+            const joined = joinRows(activity, updatedEntry.values, { ...rctx, groupState: updatedEntry.groupReviews })
+            if (joined !== updatedEntry.values) {
+              const vals = evaluateCalculatedFields(activity, joined, part, rctx.mrd, undefined, { ...rctx, groupState: updatedEntry.groupReviews })
+              updatedEntry = { ...updatedEntry, values: vals }
+            }
           }
 
           // "Send back to the vendor when …" (e.g. NG points that need the vendor's timeline and plan): a submitted form

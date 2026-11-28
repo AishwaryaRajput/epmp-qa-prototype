@@ -2,8 +2,9 @@
 import { showDate } from './showDate'
 import { LatestFirst } from './LatestFirst'
 import type { FieldRendererProps } from './FieldRenderer'
-import type { FieldDefinition } from '../domain'
+import type { ConditionNode, FieldDefinition } from '../domain'
 import type { RowRule } from '../engine/rowReview'
+import { earlierRowOpen } from '../engine/rules'
 import type { ReactNode } from 'react'
 import { createContext, useContext } from 'react'
 
@@ -100,7 +101,9 @@ interface FormRowsProps {
   onlyRow?: number
 }
 /** Rows before the latest are read-only history (FieldDefinition.lockEarlierRows). */
-const rowLocked = (field: FieldDefinition, i: number, n: number) => !!field.lockEarlierRows && i < n - 1
+/** lockEarlierRows, unless the row is still open (FieldDefinition.earlierRowsOpenUntilDone, e.g. its actual date not in yet). */
+const rowLocked = (field: FieldDefinition, i: number, n: number, row?: Record<string, any>, rule?: (c: ConditionNode, r: Record<string, any>) => boolean) =>
+  !!field.lockEarlierRows && i < n - 1 && !earlierRowOpen(field, row, rule)
 
 /**
  * A table in the 'form' layout (FieldDefinition.layout): every row is a card of labelled fields, and only the columns
@@ -134,7 +137,7 @@ export function FormRows({ field, rows, rowRule, colEditable, setCell, removeRow
                 const system = owner === 'System' || !!c.calc
                 // A cell's row lock (TableColumn.lockRule, e.g. the earlier dates are not in yet) keeps it read-only.
                 const cellLocked = !!c.lockRule && !!rowRule?.(c.lockRule, r)
-                const editable = !system && !!colEditable?.(c) && !!setCell && !rowLocked(field, i, rows.length) && !cellLocked
+                const editable = !system && !!colEditable?.(c) && !!setCell && !rowLocked(field, i, rows.length, r, rowRule) && !cellLocked
                 const required = c.required || (c.requiredRule && rowRule?.(c.requiredRule, r))
                 const v = r[c.key]
                 const lockNote = cellLocked && !system && !!colEditable?.(c) && (v === undefined || v === null || v === '') ? c.lockMessage : undefined

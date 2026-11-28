@@ -927,7 +927,9 @@ export function carryRows(def: Pick<ActivityDefinition, 'fields' | 'parameters'>
   const rule = rowRuleFor(def, values, extra)
   const tag = `${host.key}:${n}`
   if (items.some((r) => r._carry === tag)) return values
-  const open = items.filter((r) => Number(r[c.roundColumn]) === n && (!c.when || rule(c.when, r)))
+  // With join, an item already in round n + 1 (it joined) is not carried twice.
+  const already = (r: Record<string, any>) => !!c.join && items.some((x) => Number(x[c.roundColumn]) === n + 1 && c.keep.every((k) => x[k] === r[k]))
+  const open = items.filter((r) => Number(r[c.roundColumn]) === n && (!c.when || rule(c.when, r)) && !already(r))
   const firstOf = (r: Record<string, any>, keys: string[]) => keys.map((k) => r[k]).find((v) => !isBlank(v))
   const copies = open.map((r) => ({
     ...Object.fromEntries(c.keep.map((k) => [k, r[k]])),
@@ -938,6 +940,64 @@ export function carryRows(def: Pick<ActivityDefinition, 'fields' | 'parameters'>
     _kept: c.keep
   }))
   return copies.length ? { ...values, [c.table]: [...items, ...copies] } : values
+}
+
+/**
+ * FieldDefinition.earlierRowsOpenUntilDone: is this earlier row still open — some cell it asks for (required, or required
+ * by a rule at some point, e.g. once its date comes) and shows is blank? Then it stays editable although later rows exist.
+ */
+export function earlierRowOpen(field: FieldDefinition, row: Record<string, any> | undefined, rule?: (c: ConditionNode, r: Record<string, any>) => boolean): boolean {
+  if (!field.earlierRowsOpenUntilDone || !row) return false
+  return (field.columns ?? []).some((c) => c.enteredBy !== 'System' && !c.calc && !c.autoFill && (c.required || !!c.requiredRule) && (!c.showRule || !!rule?.(c.showRule, row)) && isBlank(row[c.key]))
+}
+
+/**
+ * nextRow.carry.join: items of round k that meet the carry condition after round k + 1 opened (another point's new
+ * timeline accepted later) join round k + 1; and with `hostTarget`, each started row's target is the latest of its
+ * round's items (e.g. the re-inspection target date = the latest timeline of the points in it). Same values back when
+ * nothing changes.
+ */
+export function joinRows(def: Pick<ActivityDefinition, 'fields' | 'parameters'>, values: Record<string, any>, extra: RuleExtra): Record<string, any> {
+  let out = values
+  for (const host of def.fields) {
+    const c = host.nextRow?.carry
+    if (!c || (!c.join && !c.hostTarget)) continue
+    const hostRows: Record<string, any>[] = Array.isArray(out[host.key]) ? out[host.key] : []
+    let items: Record<string, any>[] = Array.isArray(out[c.table]) ? out[c.table] : []
+    const rule = rowRuleFor(def, out, extra)
+    const firstOf = (r: Record<string, any>, keys: string[]) => keys.map((k) => r[k]).find((v) => !isBlank(v))
+    const same = (a: Record<string, any>, b: Record<string, any>) => c.keep.every((k) => a[k] === b[k])
+    let added: Record<string, any>[] = []
+    if (c.join) {
+      for (let k = 1; k <= hostRows.length; k++) {
+        const tag = `${host.key}:${k}`
+        const next = [...items, ...added].filter((r) => Number(r[c.roundColumn]) === k + 1)
+        for (const r of items.filter((x) => Number(x[c.roundColumn]) === k && (!c.when || rule(c.when, x)))) {
+          if (next.some((x) => same(x, r))) continue
+          added = [...added, {
+            ...Object.fromEntries(c.keep.map((key) => [key, r[key]])),
+            ...Object.fromEntries((c.copy ?? []).map((m) => [m.to, firstOf(r, m.from)]).filter(([, v]) => v !== undefined)),
+            [c.roundColumn]: k + 1,
+            ...(c.fromColumn ? { [c.fromColumn]: k } : {}),
+            _carry: tag,
+            _kept: c.keep
+          }]
+        }
+      }
+    }
+    if (added.length) items = [...items, ...added]
+    let hosts = hostRows
+    if (c.hostTarget) {
+      const t = c.hostTarget
+      hosts = hostRows.map((h, i) => {
+        const dates = items.filter((r) => Number(r[c.roundColumn]) === i + 2 && !isBlank(r[t.from])).map((r) => String(r[t.from])).sort()
+        const latest = dates[dates.length - 1]
+        return latest && h[t.column] !== latest ? { ...h, [t.column]: latest } : h
+      })
+    }
+    if (added.length || hosts.some((h, i) => h !== hostRows[i])) out = { ...out, [c.table]: items, [host.key]: hosts }
+  }
+  return out
 }
 
 /** nextRow.carry, undone: the carried copies of host row n that nobody has filled in go when that row is withdrawn. */

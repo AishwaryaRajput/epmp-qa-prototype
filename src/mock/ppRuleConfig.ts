@@ -172,11 +172,6 @@ export const POINT_ROW_STATUS = {
   onTime: 'Closed on time',
   late: 'Closed late'
 }
-/** The round's check (re-inspection, revised OT …) opens once MSIL has decided every point of the round. */
-export const HOST_WAITS = (roundOpen: string) => gt(F(roundOpen), K(0))
-export const HOST_WAITS_MSG = 'Opens when MSIL has decided every point of this round.'
-/** The check is not waiting for MSIL (its date is in, or every point of the round is decided): only then is it late. */
-export const HOST_NOT_WAITING = (actual: string, roundOpen: string) => OR(filled(F(actual)), eq(F(roundOpen), K(0)))
 export const closureCols = (): TableColumn[] => [
   { key: 'pt_status', label: 'Point status', type: 'dropdown', options: POINT_STATUSES, enteredBy: 'System', showRule: CARRIED_ROW, calc: pointStatusCalc },
   { key: 'pt_first_due', label: 'Original timeline', type: 'date', enteredBy: 'System', showRule: CARRIED_ROW },
@@ -202,7 +197,14 @@ export const pointCols = (nextNoField: string): TableColumn[] => [
 export const unsettledRow = (plan: string, date: string) =>
   AND(ne(F('pic_judgment'), K('Accept')), OR(ne(F('pic_decision'), K('Accept')), AND(NEEDS_PLAN_ROW, OR(blank(F(plan)), blank(F(date))))))
 /** The calculated round fields of a closure loop over `table` whose checks are the rows of `host`. */
-export function closureCalcs(o: { table: string; host: string; p: string; plan: string; date: string; round: ConditionNode }): PpFieldSpec[] {
+/**
+ * A point ready for the next round (client, Nov 28): not closed, and its new plan + timeline accepted by the PIC. The
+ * first ready point of a round opens the next round; points ready later join it (nextRow.carry.join).
+ */
+export const READY_ROW = (plan: string, date: string) => AND(ne(F('pic_judgment'), K('Accept')), eq(F('pic_decision'), K('Accept')), filled(F(plan)), filled(F(date)))
+/** Still being decided somewhere (any round): not closed and not ready for the next round. */
+const PENDING_ROW = (plan: string, date: string) => AND(ne(F('pic_judgment'), K('Accept')), OR(ne(F('pic_decision'), K('Accept')), blank(F(plan)), blank(F(date))))
+export function closureCalcs(o: { table: string; host: string; p: string; plan: string; date: string; round: ConditionNode; actual?: string }): PpFieldSpec[] {
   const cnt = (where?: ConditionNode): CalcSpec => ({ rules: [], else: { kind: 'aggregate', fn: 'count', sources: [{ table: o.table }], ...(where ? { where } : {}) } })
   const n = (k: string) => `${o.p}${k}`
   return [
@@ -214,11 +216,16 @@ export function closureCalcs(o: { table: string; host: string; p: string; plan: 
     { k: n('round_open'), l: 'Points of the current round not settled', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: cnt(AND(o.round, unsettledRow(o.plan, o.date))) },
     { k: n('round_unclosed'), l: 'Points of the current round not closed by MSIL', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: cnt(AND(o.round, ne(F('pic_judgment'), K('Accept')))) },
     { k: n('prev_round_open'), l: 'Points of the round just checked not settled', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: cnt(AND(eq(F('round'), F(n('host_rows'))), unsettledRow(o.plan, o.date))) },
-    { k: n('pic_waiting'), l: 'Plans the vendor still owes', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: cnt(AND(o.round, NEEDS_PLAN_ROW, OR(blank(F(o.plan)), blank(F(o.date))))) },
+    // Any round: a point of an earlier round can still be worked on after the next round opened.
+    { k: n('pic_waiting'), l: 'Plans the vendor still owes', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: cnt(AND(NEEDS_PLAN_ROW, OR(blank(F(o.plan)), blank(F(o.date))))) },
+    { k: n('round_ready'), l: 'Points of the current round ready for the next (new timeline accepted)', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: cnt(AND(o.round, READY_ROW(o.plan, o.date))) },
+    { k: n('prev_round_ready'), l: 'Points of the round just checked ready for the next', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: cnt(AND(eq(F('round'), F(n('host_rows'))), READY_ROW(o.plan, o.date))) },
+    { k: n('pending_any'), l: 'Points still being decided (any round)', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: cnt(PENDING_ROW(o.plan, o.date)) },
+    ...(o.actual ? [{ k: n('host_missing'), l: 'Checks without their actual date', t: 'number' as const, by: 'System' as const, src: 'calculated' as const, hidden: true, calc: { rules: [], else: { kind: 'aggregate' as const, fn: 'count' as const, sources: [{ table: o.host }], where: blank(F(o.actual)) } } }] : []),
     // From the point table alone (no dependency on the check rows, whose status uses it): open points of the latest round.
     { k: n('latest_round'), l: 'Latest round with points', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: { rules: [], else: { kind: 'aggregate', fn: 'max', sources: [{ table: o.table, column: 'round' }] } } },
     { k: n('latest_round_open'), l: 'Points of the latest round not accepted by MSIL', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: cnt(AND(eq(F('round'), F(n('latest_round'))), ne(F('pic_judgment'), K('Accept')))) },
-    { k: n('closure_waiting'), l: 'Closures the vendor still owes', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: cnt(AND(o.round, CARRIED_ROW, blank(F('vendor_judgment')))) }
+    { k: n('closure_waiting'), l: 'Closures the vendor still owes', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: cnt(AND(CARRIED_ROW, blank(F('vendor_judgment')))) }
   ]
 }
 
@@ -226,13 +233,12 @@ const CURRENT_ROUND = eq(F('round'), F('current_round'))
 /** Every reason of the current round accepted, the latest actual not beyond MRD, and that round's revised OT target date not there yet. */
 // Also after an actual beyond MRD: the OT stays Non-OT, but its reasons still go round until MSIL closes each one.
 // … and once the revised OT of this round is done (its actual date): one check at the end of each round.
-const REOT_DUE = AND(IS_NON_OT, gt(F('round_points'), K(0)), eq(F('round_open'), K(0)), gt(F('round_unclosed'), K(0)), OR(eq(F('host_rows'), K(0)), filled(F('reot.actual_date'))))
+// A new timeline accepted for a reason opens the next round (client, Nov 28); reasons given one later join it.
+const REOT_DUE = AND(IS_NON_OT, gt(F('round_ready'), K(0)))
 /** Back to the vendor: a plan to give, a closure to give, or a Non-OT round with no open reason. */
-const VENDOR_NEEDED = OR(AND(IS_NON_OT, gt(F('pic_points_waiting'), K(0))), AND(IS_NON_OT, gt(F('closure_waiting'), K(0))), AND(IS_NON_OT, eq(F('ot_case_status'), K('Open')), eq(F('round_points'), K(0))))
+const VENDOR_NEEDED = OR(AND(IS_NON_OT, gt(F('pic_points_waiting'), K(0))), AND(IS_NON_OT, gt(F('closure_waiting'), K(0))), AND(IS_NON_OT, eq(F('ot_case_status'), K('Open')), eq(F('round_points'), K(0))), AND(IS_NON_OT, eq(F('pending_any'), K(0)), gt(F('host_missing'), K(0))))
 /** Revised OT target date row: the actual OT is after that date (or not done and the due date is past), still within MRD. */
 const REOT_LATE = AND(
-  // Not while the revised OT waits for MSIL's decisions on the round's reasons (it can't be done yet).
-  HOST_NOT_WAITING('actual_date', 'round_open'),
   filled(F('due_date')),
   OR(gt(F('actual_date'), F('due_date')), AND(blank(F('actual_date')), gt(TODAY, F('due_date')))),
   OR(blank(F('actual_date')), le(F('actual_date'), OT_LIMIT))
@@ -308,9 +314,9 @@ const PP9: PpFieldSpec[] = [
   { k: 'reot_rows', l: 'Revised OT target date rows', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('reot') },
   { k: 'non_ot_found', l: 'Revised OT target dates with Non-OT', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('reot', OR(eq(F('system_status'), K('Non-OT')), eq(F('pic_status'), K('Non-OT')))) },
   // Round n + 1 starts with revised OT target date n; it holds the reasons carried from round n (closure) and new ones.
-  ...closureCalcs({ table: 'non_ot_rows', host: 'reot', p: '', plan: 'action_plan', date: 'target_date', round: CURRENT_ROUND }).filter((s) => s.k !== 'host_rows' && s.k !== 'pic_waiting'),
+  ...closureCalcs({ table: 'non_ot_rows', host: 'reot', p: '', plan: 'action_plan', date: 'target_date', round: CURRENT_ROUND, actual: 'actual_date' }).filter((s) => s.k !== 'host_rows' && s.k !== 'pic_waiting'),
   { k: 'host_rows', l: 'Checks done', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('reot') },
-  { k: 'pic_points_waiting', l: 'Plans the vendor still owes', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('non_ot_rows', AND(CURRENT_ROUND, NEEDS_PLAN_ROW, OR(blank(F('action_plan')), blank(F('target_date'))))) },
+  { k: 'pic_points_waiting', l: 'Plans the vendor still owes', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: count('non_ot_rows', AND(NEEDS_PLAN_ROW, OR(blank(F('action_plan')), blank(F('target_date'))))) },
   { k: 'next_target', l: 'Next revised OT target date', t: 'date', by: 'System', src: 'calculated', hidden: true, calc: { rules: [], else: { kind: 'aggregate', fn: 'max', sources: [{ table: 'non_ot_rows', column: 'target_date' }], where: AND(CURRENT_ROUND, ne(F('pic_judgment'), K('Accept'))) } } },
   // The latest round's Actual OT date (kept under its old key for the delay, deviation and dashboards).
   {
@@ -324,7 +330,8 @@ const PP9: PpFieldSpec[] = [
       rules: [
         { when: eq(F('reot.system_status'), K('Non-OT')), value: val('Non-OT') },
         // A reason MSIL has not closed yet keeps it Non-OT.
-        { when: AND(filled(F('reot')), gt(F('round_unclosed'), K(0))), value: val('Non-OT') },
+        // … or a reason still being decided in any round, or a revised OT not done yet (needed to close its round).
+        { when: AND(filled(F('reot')), OR(gt(F('round_unclosed'), K(0)), gt(F('pending_any'), K(0)), gt(F('host_missing'), K(0)))), value: val('Non-OT') },
         { when: filled(F('reot.pic_status')), value: { kind: 'operand', operand: F('reot.pic_status') } },
         { when: filled(F('reot.system_status')), value: { kind: 'operand', operand: F('reot.system_status') } },
         { when: filled(F('reot')), value: val('Non-OT') },
@@ -356,7 +363,7 @@ const PP9: PpFieldSpec[] = [
     calc: {
       rules: [
         { when: eq(F('ot_status'), K('OT')), value: val('Closed') },
-        { when: AND(IS_NON_OT, LATE_ACTUAL, gt(F('round_points'), K(0)), eq(F('round_open'), K(0)), gt(F('host_rows'), K(0)), eq(F('round_unclosed'), K(0)), OR(eq(F('deviation_raised'), K('Not applicable')), AND(eq(F('deviation_raised'), K('Yes')), filled(F('e_doc_number')), filled(F('deviation_approval_status'))))), value: val('Closed') },
+        { when: AND(IS_NON_OT, LATE_ACTUAL, gt(F('round_points'), K(0)), eq(F('round_open'), K(0)), gt(F('host_rows'), K(0)), eq(F('round_unclosed'), K(0)), eq(F('pending_any'), K(0)), eq(F('host_missing'), K(0)), OR(eq(F('deviation_raised'), K('Not applicable')), AND(eq(F('deviation_raised'), K('Yes')), filled(F('e_doc_number')), filled(F('deviation_approval_status'))))), value: val('Closed') },
         { when: IS_NON_OT, value: val('Open') }
       ],
       else: val('')
@@ -401,10 +408,13 @@ const PP9: PpFieldSpec[] = [
     groupTitles: { first: 'OT check', next: 'OT check' },
     showUnderGroupsOf: 'non_ot_rows', groupOffset: 1,
     // Starting revised OT target date n carries round n's open reasons into round n + 1 for their closure.
-    nextRow: { when: REOT_DUE, keepWhile: eq(F('prev_round_open'), K(0)), carry: { table: 'non_ot_rows', roundColumn: 'round', when: ne(F('pic_judgment'), K('Accept')), keep: ['point_no', 'raised_by', 'reason', 'remark'], fromColumn: 'carried', copy: liveCopy('target_date') } },
+    nextRow: { when: REOT_DUE, keepWhile: gt(F('prev_round_ready'), K(0)), carry: { table: 'non_ot_rows', roundColumn: 'round', when: READY_ROW('action_plan', 'target_date'), keep: ['point_no', 'raised_by', 'reason', 'remark'], fromColumn: 'carried', copy: liveCopy('target_date'), join: true, hostTarget: { column: 'due_date', from: 'pt_due' } } },
+    // An earlier revised OT stays open until its actual date (and what else it asks) is in — needed to close that round.
+    earlierRowsOpenUntilDone: true,
     cols: [
       { key: 'due_date', label: 'Revised OT target date', type: 'date', enteredBy: 'System', autoFill: { from: 'field', key: 'next_target' } },
-      { key: 'actual_date', label: 'Actual OT date', type: 'date', enteredBy: 'Vendor', required: true, lockRule: HOST_WAITS('round_open'), lockMessage: HOST_WAITS_MSG },
+      // Done on its target date: owed once that date has come.
+      { key: 'actual_date', label: 'Actual OT date', type: 'date', enteredBy: 'Vendor', requiredRule: AND(filled(F('due_date')), le(F('due_date'), TODAY)) },
       ...REVISED_STATUS_COLS,
       { key: 'reason', label: 'Delay reason', type: 'dropdown', optionsFrom: 'delay-reasons', enteredBy: 'Vendor', showRule: REOT_LATE, requiredRule: REOT_LATE },
       { key: 'remark', label: 'Delay remark', type: 'longText', enteredBy: 'Vendor', showRule: REOT_LATE, requiredRule: REOT_LATE }
@@ -605,10 +615,9 @@ const OTOP_REVISED_STATUS_COLS: TableColumn[] = [
   { ...OTOP_STATUS_COLS[0], calc: { ...OTOP_STATUS_COLS[0].calc!, rules: [{ when: AND(gt(F('otop_latest_round'), K(1)), gt(F('otop_latest_round_open'), K(0))), value: val('Non-OTOP') }, ...OTOP_STATUS_COLS[0].calc!.rules] } },
   { ...OTOP_STATUS_COLS[1], showRule: eq(F('system_status'), K('OTOP')) }
 ]
-const OTOP_REVISED_DUE = AND(isNonOtop, gt(F('otop_round_points'), K(0)), eq(F('otop_round_open'), K(0)), gt(F('otop_round_unclosed'), K(0)), OR(eq(F('otop_host_rows'), K(0)), filled(F('otop_revised.actual_end'))))
-const OTOP_VENDOR_NEEDED = OR(AND(isNonOtop, gt(F('otop_pic_waiting'), K(0))), AND(isNonOtop, gt(F('otop_closure_waiting'), K(0))), AND(isNonOtop, eq(F('otop_case_status'), K('Open')), eq(F('otop_round_points'), K(0))))
+const OTOP_REVISED_DUE = AND(isNonOtop, gt(F('otop_round_ready'), K(0)))
+const OTOP_VENDOR_NEEDED = OR(AND(isNonOtop, gt(F('otop_pic_waiting'), K(0))), AND(isNonOtop, gt(F('otop_closure_waiting'), K(0))), AND(isNonOtop, eq(F('otop_case_status'), K('Open')), eq(F('otop_round_points'), K(0))), AND(isNonOtop, eq(F('otop_pending_any'), K(0)), gt(F('otop_host_missing'), K(0))))
 const OTOP_REVISED_LATE = AND(
-  HOST_NOT_WAITING('actual_end', 'otop_round_open'),
   filled(F('due_date')),
   OR(gt(F('actual_end'), F('due_date')), AND(blank(F('actual_end')), gt(TODAY, F('due_date')))),
   OR(blank(F('actual_end')), le(F('actual_end'), OTOP_LIMIT))
@@ -631,7 +640,7 @@ const MPP1: PpFieldSpec[] = [
   { k: 'otop_revised_rows', l: 'Revised OTOP rows', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: OTOP_COUNT('otop_revised') },
   { k: 'otop_non_otop_found', l: 'Revised OTOP rounds with Non-OTOP', t: 'number', by: 'System', src: 'calculated', hidden: true, calc: OTOP_COUNT('otop_revised', OR(AND(eq(F('system_status'), K('Non-OTOP')), blank(F('pic_status'))), eq(F('pic_status'), K('Non-OTOP')))) },
   // Round n + 1 starts with revised OTOP date n; it holds the reasons carried from round n (closure) and new ones.
-  ...closureCalcs({ table: 'non_otop_reasons', host: 'otop_revised', p: 'otop_', plan: 'action_plan', date: 'revised_otop_date', round: OTOP_ROUND }),
+  ...closureCalcs({ table: 'non_otop_reasons', host: 'otop_revised', p: 'otop_', plan: 'action_plan', date: 'revised_otop_date', round: OTOP_ROUND, actual: 'actual_end' }),
   { k: 'otop_next_target', l: 'Next revised OTOP date', t: 'date', by: 'System', src: 'calculated', hidden: true, calc: { rules: [], else: { kind: 'aggregate', fn: 'max', sources: [{ table: 'non_otop_reasons', column: 'revised_otop_date' }], where: AND(OTOP_ROUND, ne(F('pic_judgment'), K('Accept'))) } } },
   {
     k: 'otop_latest_actual', l: 'Latest OTOP actual end', t: 'date', by: 'System', src: 'calculated', hidden: true,
@@ -643,7 +652,7 @@ const MPP1: PpFieldSpec[] = [
     calc: {
       rules: [
         // A reason MSIL has not closed yet keeps it Non-OTOP.
-        { when: AND(filled(F('otop_revised')), gt(F('otop_round_unclosed'), K(0))), value: val('Non-OTOP') },
+        { when: AND(filled(F('otop_revised')), OR(gt(F('otop_round_unclosed'), K(0)), gt(F('otop_pending_any'), K(0)), gt(F('otop_host_missing'), K(0)))), value: val('Non-OTOP') },
         { when: filled(F('otop_revised.pic_status')), value: { kind: 'operand', operand: F('otop_revised.pic_status') } },
         { when: filled(F('otop_revised.system_status')), value: { kind: 'operand', operand: F('otop_revised.system_status') } },
         { when: filled(F('otop_revised')), value: val('Non-OTOP') },
@@ -672,7 +681,7 @@ const MPP1: PpFieldSpec[] = [
     calc: {
       rules: [
         { when: eq(F('otop_status'), K('OTOP')), value: val('Closed') },
-        { when: AND(isNonOtop, otopLateActual, gt(F('otop_round_points'), K(0)), eq(F('otop_round_open'), K(0)), gt(F('otop_host_rows'), K(0)), eq(F('otop_round_unclosed'), K(0)), OR(eq(F('deviation_raised'), K('Not applicable')), AND(eq(F('deviation_raised'), K('Yes')), filled(F('e_doc_number')), filled(F('deviation_approval_status'))))), value: val('Closed') },
+        { when: AND(isNonOtop, otopLateActual, gt(F('otop_round_points'), K(0)), eq(F('otop_round_open'), K(0)), gt(F('otop_host_rows'), K(0)), eq(F('otop_round_unclosed'), K(0)), eq(F('otop_pending_any'), K(0)), eq(F('otop_host_missing'), K(0)), OR(eq(F('deviation_raised'), K('Not applicable')), AND(eq(F('deviation_raised'), K('Yes')), filled(F('e_doc_number')), filled(F('deviation_approval_status'))))), value: val('Closed') },
         { when: isNonOtop, value: val('Open') }
       ],
       else: val('')
@@ -713,10 +722,11 @@ const MPP1: PpFieldSpec[] = [
     k: 'otop_revised', l: 'Revised OTOP date', t: 'table', by: 'Vendor', val: true, maxRows: 1, lockEarlierRows: true, alwaysEditable: true, rowNoun: 'revised OTOP date', section: O2, vendor: true,
     showUnderGroupsOf: 'non_otop_reasons', groupOffset: 1,
     groupTitles: { first: 'OTOP check', next: 'OTOP check' },
-    nextRow: { when: OTOP_REVISED_DUE, keepWhile: eq(F('otop_prev_round_open'), K(0)), carry: { table: 'non_otop_reasons', roundColumn: 'round', when: ne(F('pic_judgment'), K('Accept')), keep: ['point_no', 'raised_by', 'due_to_ecn', 'breakup', 'tp_breakup', 'detail'], fromColumn: 'carried', copy: liveCopy('revised_otop_date') } },
+    nextRow: { when: OTOP_REVISED_DUE, keepWhile: gt(F('otop_prev_round_ready'), K(0)), carry: { table: 'non_otop_reasons', roundColumn: 'round', when: READY_ROW('action_plan', 'revised_otop_date'), keep: ['point_no', 'raised_by', 'due_to_ecn', 'breakup', 'tp_breakup', 'detail'], fromColumn: 'carried', copy: liveCopy('revised_otop_date'), join: true, hostTarget: { column: 'due_date', from: 'pt_due' } } },
+    earlierRowsOpenUntilDone: true,
     cols: [
       { key: 'due_date', label: 'Revised OTOP date', type: 'date', enteredBy: 'System', autoFill: { from: 'field', key: 'otop_next_target' } },
-      { key: 'actual_end', label: 'OTOP actual end', type: 'date', enteredBy: 'Vendor', required: true, lockRule: HOST_WAITS('otop_round_open'), lockMessage: HOST_WAITS_MSG },
+      { key: 'actual_end', label: 'OTOP actual end', type: 'date', enteredBy: 'Vendor', requiredRule: AND(filled(F('due_date')), le(F('due_date'), TODAY)) },
       ...OTOP_REVISED_STATUS_COLS,
       { key: 'reason', label: 'Delay reason', type: 'dropdown', optionsFrom: 'delay-reasons', enteredBy: 'Vendor', showRule: OTOP_REVISED_LATE, requiredRule: OTOP_REVISED_LATE },
       { key: 'remark', label: 'Remark', type: 'longText', enteredBy: 'Vendor', showRule: OTOP_REVISED_LATE, requiredRule: OTOP_REVISED_LATE }

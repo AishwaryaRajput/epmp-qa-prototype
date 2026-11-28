@@ -1220,6 +1220,13 @@ function TableColumnsEditor({ field, onUpdate, allFields, params = [] }: { field
         <span className="font-medium">Only the latest row can be edited</span>
         <span className="text-[var(--color-muted)]">(earlier rows stay as read-only history)</span>
       </label>
+      {field.lockEarlierRows && (
+        <label className="mb-2 ml-5 flex items-center gap-1.5 text-[11px]">
+          <input type="checkbox" checked={!!field.earlierRowsOpenUntilDone} onChange={(e) => onUpdate({ earlierRowsOpenUntilDone: e.target.checked || undefined })} aria-label="Earlier rows stay open until complete" />
+          <span className="font-medium">…but an earlier row stays editable until every cell it requires is filled</span>
+          <span className="text-[var(--color-muted)]">(e.g. an earlier round's re-inspection date and evidence)</span>
+        </label>
+      )}
       <RowStatusEditor field={field} onUpdate={onUpdate} />
       <div className="mb-2 space-y-1 text-[11px]">
         <div className="font-medium">Start a new row when (checked on save; empty = never)</div>
@@ -1600,6 +1607,20 @@ function CarryEditor({ field, allFields, params, onUpdate }: { field: FieldDefin
               </div>
             ))}
             <button type="button" onClick={() => set({ ...c, copy: [...(c.copy ?? []), { to: '', from: [] }] })} className="text-[var(--color-primary)] hover:underline">+ Copy a cell into the carried row</button>
+            <label className="flex items-center gap-1.5">
+              <input type="checkbox" checked={!!c.join} onChange={(e) => set({ ...c, join: e.target.checked || undefined })} aria-label="Rows that qualify later join the next round" />
+              Rows of a round that qualify later (e.g. a new timeline accepted after the next round opened) join that next round
+            </label>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span>Each started row's</span>
+              <select value={c.hostTarget?.column ?? ''} onChange={(e) => set({ ...c, hostTarget: e.target.value ? { column: e.target.value, from: c.hostTarget?.from ?? '' } : undefined })} className="rounded border border-[var(--color-border)] px-1.5 py-0.5" aria-label="Started row target column">
+                <option value="">(none)</option>
+                {(field.columns ?? []).map((col) => <option key={col.key} value={col.key}>{col.label}</option>)}
+              </select>
+              <span>= the latest</span>
+              {colSelect(c.hostTarget?.from, (v) => set({ ...c, hostTarget: c.hostTarget ? { ...c.hostTarget, from: v ?? '' } : undefined }), 'Started row target from', '(column)')}
+              <span>of the rows carried into its round</span>
+            </div>
           </div>
           <div>Carry a row only when (row values; empty = every row of the round):</div>
           <ConditionEditor value={c.when} onChange={(when) => set({ ...c, when })} env={{ fields: [...allFields, ...cols.map((x) => ({ key: x.key, label: x.label, type: x.type, options: x.options } as FieldDefinition))], params }} />
